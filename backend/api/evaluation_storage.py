@@ -4,10 +4,9 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
 
+import requests
 from dotenv import load_dotenv
 from fastapi import HTTPException
 
@@ -57,13 +56,9 @@ def _supabase_headers(content_type: str | None = None) -> dict[str, str]:
 
 
 def _raise_storage_error(exc: Exception, action: str) -> None:
-    if isinstance(exc, HTTPError):
-        try:
-            detail = exc.read().decode("utf-8", errors="ignore")
-        except Exception:
-            detail = str(exc)
+    if isinstance(exc, requests.HTTPError):
         raise HTTPException(status_code=500, detail=f"DALTP could not {action} the evaluation report. Please try again later.") from exc
-    if isinstance(exc, URLError):
+    if isinstance(exc, requests.RequestException):
         raise HTTPException(status_code=500, detail=f"DALTP could not reach evaluation report storage. Please try again later.") from exc
     raise HTTPException(status_code=500, detail=f"DALTP could not {action} the evaluation report. Please try again later.") from exc
 
@@ -73,15 +68,15 @@ def upload_evaluation_archive(local_path: Path, *, user_id: str, run_id: str) ->
     metadata = evaluation_storage_metadata(user_id=user_id, run_id=run_id)
     object_key = metadata["archivePath"]
     upload_url = _storage_api_url(f"/object/{quote(SUPABASE_EVALUATIONS_BUCKET, safe='')}/{quote(object_key, safe='/')}")
-    request = Request(
-        upload_url,
-        data=local_path.read_bytes(),
-        headers={**_supabase_headers("application/zip"), "x-upsert": "true"},
-        method="POST",
-    )
     try:
-        with urlopen(request):
-            return metadata
+        response = requests.post(
+            upload_url,
+            data=local_path.read_bytes(),
+            headers={**_supabase_headers("application/zip"), "x-upsert": "true"},
+            timeout=120,
+        )
+        response.raise_for_status()
+        return metadata
     except Exception as exc:  # pragma: no cover
         _raise_storage_error(exc, "upload")
     return metadata
@@ -95,10 +90,10 @@ def download_evaluation_archive_bytes(run: dict[str, Any]) -> bytes:
     bucket = run.get("storageBucket") or SUPABASE_EVALUATIONS_BUCKET
     object_key = run.get("archivePath") or ""
     download_url = _storage_api_url(f"/object/authenticated/{quote(bucket, safe='')}/{quote(object_key, safe='/')}")
-    request = Request(download_url, headers=_supabase_headers(), method="GET")
     try:
-        with urlopen(request) as response:
-            return response.read()
+        response = requests.get(download_url, headers=_supabase_headers(), timeout=120)
+        response.raise_for_status()
+        return response.content
     except Exception as exc:  # pragma: no cover
         _raise_storage_error(exc, "download")
     return b""
@@ -114,9 +109,9 @@ def delete_evaluation_archive(run: dict[str, Any]) -> None:
         return
     delete_url = _storage_api_url(f"/object/{quote(bucket, safe='')}")
     payload = json.dumps({"prefixes": [object_key]}).encode("utf-8")
-    request = Request(delete_url, data=payload, headers=_supabase_headers("application/json"), method="DELETE")
     try:
-        with urlopen(request):
-            return
+        response = requests.delete(delete_url, data=payload, headers=_supabase_headers("application/json"), timeout=60)
+        response.raise_for_status()
+        return
     except Exception as exc:  # pragma: no cover
         _raise_storage_error(exc, "delete")

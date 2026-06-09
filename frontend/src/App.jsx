@@ -275,21 +275,33 @@ function App() {
       if (previousStatus && previousStatus !== job.status) {
         if (job.status === "completed") {
           pushToast("success", `${job.title} completed successfully.`);
+          if (job.type === "evaluation") {
+            refreshDatasetsAndBundles();
+          }
         } else if (job.status === "failed") {
           pushToast("error", job.error ? `${job.title} failed: ${job.error}` : `${job.title} failed.`);
         }
       }
       if (job.type === "evaluation") {
+        const previousStep = previousSnapshot?.currentStep;
+        const currentStep = job.metadata?.currentStep;
+        if (previousStep && currentStep && previousStep !== currentStep) {
+          const progressMessage = evaluationProgressToast(job, currentStep);
+          if (progressMessage) {
+            pushToast("success", progressMessage);
+          }
+        }
         const previousCompletedModes = previousSnapshot?.completedModes ?? [];
         const currentCompletedModes = job.metadata?.completedModes ?? [];
         const newlyCompletedModes = currentCompletedModes.filter((mode) => !previousCompletedModes.includes(mode));
         for (const mode of newlyCompletedModes) {
-          pushToast("success", `${job.title}: ${prettifyLabel(mode.replaceAll("_", " "))} finished.`);
+          pushToast("success", `${job.title}: ${evaluationModeLabel(mode)} finished.`);
         }
       }
       previousJobs.set(job.id, {
         status: job.status,
         completedModes: job.metadata?.completedModes ?? [],
+        currentStep: job.metadata?.currentStep,
       });
     }
 
@@ -1394,17 +1406,6 @@ function App() {
               <Card
                 title="Current evaluation health"
                 subtitle={selectedRun ? `${selectedRun.name} - benchmark ${summary.benchmarkSize ?? 0} samples` : "No completed evaluation reports in this account yet"}
-                action={
-                  selectedRun ? (
-                    <button
-                      type="button"
-                      className="card-action-btn"
-                      onClick={() => setActiveScreen("evaluation")}
-                    >
-                      Compare outputs
-                    </button>
-                  ) : null
-                }
               >
                 {selectedRun && (summary.systems ?? []).length ? (
                   (summary.systems ?? []).map((system) => (
@@ -1431,10 +1432,9 @@ function App() {
                         className={`run-row ${selectedRunId === run.id ? "selected" : ""}`}
                         onClick={() => {
                           setSelectedRunId(run.id);
-                          setActiveScreen("evaluation");
                         }}
                       >
-                        <div>
+                        <div className="run-row-main">
                           <div className="run-row-title">{run.name}</div>
                           <div className="run-row-sub">
                             {run.model} - {run.benchmarkSize} samples
@@ -2001,7 +2001,7 @@ function App() {
               subtitle="Review the benchmark summary, compare systems, and inspect actual answers against model outputs."
             />
 
-            <div className="two-col">
+            <div className="two-col evaluation-layout">
               <Card title="Launch evaluation" subtitle="Run predictions and scoring against a benchmark dataset already stored in DALTP.">
                 <form className="form-grid" onSubmit={handleCreateEvaluationJob}>
                   <FormField label="Evaluation trial name">
@@ -2095,13 +2095,27 @@ function App() {
                 </form>
               </Card>
 
-              <Card title="Evaluation jobs" subtitle="Only evaluation runs are shown here so scoring activity is easier to follow.">
-                <JobPanel
-                  jobs={evaluationJobs}
-                  onDeleteJob={handleDeleteJob}
-                  emptyText="No evaluation jobs yet. Launch a benchmark run to populate job history."
-                />
-              </Card>
+              <div className="evaluation-side-panel">
+                <Card title="Completed reports" subtitle="Select a successful evaluation to inspect or download it.">
+                  <EvaluationReportList
+                    runs={runs}
+                    selectedRunId={selectedRunId}
+                    downloadingRunId={downloadingRunId}
+                    deletingRunId={deletingRunId}
+                    onSelectRun={setSelectedRunId}
+                    onDownloadRun={handleDownloadEvaluationRun}
+                    onDeleteRun={handleDeleteEvaluationRun}
+                  />
+                </Card>
+
+                <Card title="Evaluation jobs" subtitle="Job history stays here while scoring runs in the background.">
+                  <JobPanel
+                    jobs={evaluationJobs}
+                    onDeleteJob={handleDeleteJob}
+                    emptyText="No evaluation jobs yet. Launch a benchmark run to populate job history."
+                  />
+                </Card>
+              </div>
             </div>
 
             <Card
@@ -2522,7 +2536,7 @@ function App() {
               </Card>
 
               <Card title="Dataset registry" subtitle={`${datasets.length} datasets available in this account`}>
-                <div className="dataset-grid">
+                <div className="dataset-grid scroll-panel">
                   {datasets.length ? (
                     datasets.map((dataset) => (
                       <div key={dataset.id} className="dataset-card">
@@ -2874,6 +2888,114 @@ function ActivityBanner({ jobs, onOpenDatasets, onOpenEvaluation }) {
   );
 }
 
+function evaluationModeLabel(mode) {
+  const labels = {
+    base: "Base model",
+    rag: "RAG model",
+    fine_tuned: "Fine-tuned model",
+    fine_tuned_rag: "Fine-tuned + RAG model",
+  };
+  return labels[mode] ?? prettifyLabel(String(mode ?? "").replaceAll("_", " "));
+}
+
+function evaluationStepMessage(job) {
+  if (job.type !== "evaluation") {
+    return job.updatedAt ? `Updated ${formatDateTime(job.updatedAt)}` : prettifyLabel(job.type);
+  }
+
+  const step = job.metadata?.currentStep;
+  const completedModes = job.metadata?.completedModes ?? [];
+  if (job.status === "queued" || step === "queued") {
+    return "Evaluation is queued and will start shortly.";
+  }
+  if (job.status === "failed") {
+    return job.error || "Evaluation stopped before the final report was ready.";
+  }
+  if (job.status === "completed" || step === "completed") {
+    return "Evaluation report is ready.";
+  }
+  if (step === "running") {
+    return "Evaluation is starting.";
+  }
+  if (step === "scoring") {
+    return "Scoring model answers against the benchmark.";
+  }
+  if (step === "saving_report") {
+    return "Saving the evaluation report for download.";
+  }
+  if (typeof step === "string" && step.startsWith("running_")) {
+    return `${evaluationModeLabel(step.replace("running_", ""))} evaluation started.`;
+  }
+  if (typeof step === "string" && step.startsWith("completed_")) {
+    return `${evaluationModeLabel(step.replace("completed_", ""))} evaluation finished.`;
+  }
+  if (completedModes.length) {
+    return `${completedModes.map(evaluationModeLabel).join(", ")} finished.`;
+  }
+  return "Evaluation is running.";
+}
+
+function evaluationProgressToast(job, step) {
+  if (typeof step !== "string") {
+    return "";
+  }
+  if (step.startsWith("running_")) {
+    return `${job.title}: ${evaluationModeLabel(step.replace("running_", ""))} evaluation started.`;
+  }
+  if (step === "scoring") {
+    return `${job.title}: scoring started.`;
+  }
+  if (step === "saving_report") {
+    return `${job.title}: saving report.`;
+  }
+  return "";
+}
+
+function EvaluationReportList({
+  runs,
+  selectedRunId,
+  downloadingRunId,
+  deletingRunId,
+  onSelectRun,
+  onDownloadRun,
+  onDeleteRun,
+}) {
+  if (!runs.length) {
+    return <EmptyState text="No completed evaluation reports yet. Successful runs will appear here." />;
+  }
+
+  return (
+    <div className="report-list">
+      {runs.map((run) => (
+        <div key={run.id} className={`report-row ${selectedRunId === run.id ? "selected" : ""}`}>
+          <button type="button" className="report-select" onClick={() => onSelectRun(run.id)}>
+            <strong>{run.name}</strong>
+            <span>{run.updatedAt ? `Updated ${formatDateTime(run.updatedAt)}` : "Completed evaluation report"}</span>
+          </button>
+          <div className="report-actions">
+            <button
+              type="button"
+              className="btn btn-outline btn-tight"
+              onClick={() => onDownloadRun(run.id, run.name)}
+              disabled={downloadingRunId === run.id}
+            >
+              {downloadingRunId === run.id ? "Downloading..." : "Download"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-danger btn-tight"
+              onClick={() => onDeleteRun(run.id, run.name)}
+              disabled={deletingRunId === run.id}
+            >
+              {deletingRunId === run.id ? "Removing..." : "Remove"}
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function JobPanel({ jobs, onDeleteJob, emptyText }) {
   if (!jobs.length) {
     return <EmptyState text={emptyText || "No background jobs yet. Dataset generation, ingestion, and evaluation runs will appear here."} />;
@@ -2889,7 +3011,10 @@ function JobPanel({ jobs, onDeleteJob, emptyText }) {
           >
             <div className="bundle-item-main">
               <strong>{job.title}</strong>
-              <span>{job.updatedAt ? `Updated ${formatDateTime(job.updatedAt)}` : prettifyLabel(job.type)}</span>
+              <span>{evaluationStepMessage(job)}</span>
+              {job.type === "evaluation" && job.updatedAt ? (
+                <span className="job-updated-at">Updated {formatDateTime(job.updatedAt)}</span>
+              ) : null}
             </div>
             <StatusPill status={job.status} />
             {job.status !== "queued" && job.status !== "running" && onDeleteJob ? (

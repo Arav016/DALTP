@@ -2,8 +2,8 @@ import argparse
 import json
 import os
 from pathlib import Path
-from urllib import error, request
 
+import requests
 from openai import OpenAI
 
 from backend.dataset.ingestion import embed_db, embeddings
@@ -259,18 +259,24 @@ def parse_modal_predictions(response_payload):
 
 def generate_predictions_modal(args, prepared_samples, output_path):
     payload = build_modal_payload(args, prepared_samples)
-    body = json.dumps(payload).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-
-    req = request.Request(args.modal_endpoint, data=body, headers=headers, method="POST")
     try:
-        with request.urlopen(req) as response:
-            response_payload = json.loads(response.read().decode("utf-8"))
-    except error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(f"Modal evaluation endpoint returned HTTP {exc.code}: {detail}") from exc
-    except error.URLError as exc:
-        raise RuntimeError(f"Could not reach the Modal evaluation endpoint: {exc.reason}") from exc
+        response = requests.post(
+            args.modal_endpoint,
+            json=payload,
+            headers={"Content-Type": "application/json"},
+            timeout=900,
+            allow_redirects=True,
+        )
+        response.raise_for_status()
+        response_payload = response.json()
+    except requests.HTTPError as exc:
+        detail = exc.response.text if exc.response is not None else ""
+        status_code = exc.response.status_code if exc.response is not None else "unknown"
+        raise RuntimeError(f"Modal evaluation endpoint returned HTTP {status_code}: {detail}") from exc
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Could not reach the Modal evaluation endpoint: {exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError("Modal evaluation endpoint returned an invalid JSON response.") from exc
 
     prediction_lookup = parse_modal_predictions(response_payload)
     with output_path.open("w", encoding="utf-8") as file_handle:

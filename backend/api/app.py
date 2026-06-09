@@ -713,8 +713,37 @@ def sanitize_job_log_for_display(text: str) -> str:
     sanitized = re.sub(r"\b(?:hf|sk|rk)_[A-Za-z0-9]{12,}\b", "[redacted token]", sanitized)
     sanitized = re.sub(r"Bearer\s+[A-Za-z0-9._-]+", "Bearer [redacted]", sanitized, flags=re.IGNORECASE)
     sanitized = re.sub(r"(https?://[^\s\"'?]+)\?[^\s\"']+", r"\1?[redacted]", sanitized)
-    sanitized = re.sub(r"(?m)^Traceback \(most recent call last\):(?:\n\s+File .*)+", "Technical details were hidden for safety.", sanitized)
-    return sanitized.strip()
+
+    cleaned_lines = []
+    hidden_technical_details = False
+    technical_prefixes = (
+        "Traceback ",
+        "File ",
+        "RuntimeError:",
+        "OverflowError:",
+        "ValueError:",
+        "HTTPError:",
+        "raise ",
+        "with ",
+        "return ",
+    )
+    for line in sanitized.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if (
+            stripped.startswith(technical_prefixes)
+            or "run_logged_command(" in stripped
+            or stripped.startswith("~")
+            or stripped.startswith("^")
+        ):
+            hidden_technical_details = True
+            continue
+        cleaned_lines.append(line)
+
+    if hidden_technical_details:
+        cleaned_lines.append("Technical details were hidden for safety.")
+    return "\n".join(cleaned_lines).strip()
 
 
 def job_for_client(job: dict[str, Any]) -> dict[str, Any]:
@@ -735,7 +764,7 @@ def job_id_from_ref(job_ref: dict[str, str] | str) -> str:
 
 
 def append_job_log(job_ref: dict[str, str], text: str) -> None:
-    db_store.append_job_log(job_ref["id"], job_ref["ownerId"], sanitize_job_log_for_display(text) + ("\n" if text.endswith("\n") else ""), now_iso())
+    db_store.append_job_log(job_ref["id"], job_ref["ownerId"], text, now_iso())
 
 
 def read_job_log(job_ref: dict[str, str], max_lines: int = 120) -> str:
@@ -816,7 +845,7 @@ def run_logged_command(command: list[str], *, cwd: Path, path: dict[str, str], s
                 "Finished BERTScore",
                 "Wrote ",
             )
-            if cleaned_line.startswith(progress_prefixes) or "Traceback" in cleaned_line or "Error" in cleaned_line:
+            if cleaned_line.startswith(progress_prefixes) or "Error" in cleaned_line:
                 append_job_log(path, line)
     return_code = process.wait()
     if return_code != 0:
@@ -921,6 +950,12 @@ def summarize_evaluation_failure(exc: Exception, job_path: dict[str, str]) -> st
         return (
             "DALTP could not finish generating answers for the fine-tuned model. "
             "Please re-check the selected model artifact, then try again."
+        )
+
+    if "overflowerror" in combined or "too large to score" in combined:
+        return (
+            "DALTP generated the model answers, but one or more benchmark answers or predictions were too large to score. "
+            "Please try again with a smaller benchmark dataset or shorter benchmark answers."
         )
 
     if "evaluation scoring failed" in combined:
@@ -1036,6 +1071,11 @@ def summary_from_run(run: dict[str, Any]) -> dict[str, Any]:
         "hasScoredOutputs": bool(systems),
         "systems": systems,
     }
+
+
+def numeric_metric(metrics: dict[str, Any] | None, key: str, default: float = 0.0) -> float:
+    value = (metrics or {}).get(key)
+    return value if isinstance(value, (int, float)) else default
 
 
 def ensure_scored_evaluation_run(run: dict[str, Any]) -> None:
@@ -1171,9 +1211,9 @@ def build_dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
         if not systems:
             continue
         scored_runs.append(run)
-        best_system = max(systems, key=lambda system: system["metrics"].get("BERTScore F1", 0), default=None)
+        best_system = max(systems, key=lambda system: numeric_metric(system.get("metrics"), "BERTScore F1"), default=None)
         if best_system:
-            best_bert = max(best_bert, best_system["metrics"].get("BERTScore F1", 0))
+            best_bert = max(best_bert, numeric_metric(best_system.get("metrics"), "BERTScore F1"))
         recent_runs.append(
             {
                 "id": run["id"],
@@ -1181,7 +1221,7 @@ def build_dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
                 "model": "Llama 3.1 8B",
                 "status": "Done" if systems else "Pending",
                 "progress": 100 if systems else 0,
-                "metric": f"{best_system['metrics'].get('ROUGE-L', 0):.4f}" if best_system else "--",
+                "metric": f"{numeric_metric(best_system.get('metrics'), 'ROUGE-L'):.4f}" if best_system else "--",
                 "metricLabel": f"best ROUGE-L ({best_system['name'].replace('_', ' ')})" if best_system else "awaiting scored outputs",
                 "benchmarkSize": summary.get("benchmarkSize", 0),
                 "updatedAt": run.get("updatedAt") or run.get("createdAt"),
@@ -1962,6 +2002,9 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
         selected_modes.append("fine_tuned")
     if payload.runFineTunedRag:
         selected_modes.append("fine_tuned_rag")
+    # Run fine-tuned+RAG before fine-tuned so retrieval happens before the first
+    # Modal call. The plain fine-tuned call can then reuse the warm GPU container.
+    selected_modes.sort(key=lambda mode: {"base": 0, "rag": 1, "fine_tuned_rag": 2, "fine_tuned": 3}.get(mode, 99))
     if not selected_modes:
         raise HTTPException(status_code=400, detail="Select at least one evaluation mode.")
 
@@ -2174,12 +2217,9 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
             append_job_log(job_path, "Scoring model outputs...\n")
             run_logged_command(compare_command, cwd=ROOT_DIR, path=job_path, step_label="Evaluation scoring")
             summary_payload = load_json(run_dir / "scored" / "comparison_summary.json", {})
-            update_job_manifest(
-                job_path,
-                status="completed",
-                metadata={**base_metadata, "currentStep": "completed"},
-                result={"runId": run_id, "collectionName": collection_name},
-            )
+            base_metadata["currentStep"] = "saving_report"
+            update_job_manifest(job_path, metadata=base_metadata)
+            append_job_log(job_path, "Saving evaluation report...\n")
             persist_evaluation_run_artifact(
                 run_id=run_id,
                 user=user,
@@ -2188,6 +2228,12 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
                 manifest=run_manifest,
                 summary=summary_payload if isinstance(summary_payload, dict) else None,
                 created_at=created_at,
+            )
+            update_job_manifest(
+                job_path,
+                status="completed",
+                metadata={**base_metadata, "currentStep": "completed"},
+                result={"runId": run_id, "collectionName": collection_name},
             )
             append_job_log(job_path, f"Evaluation completed for run {run_id}.\n")
         except Exception as exc:

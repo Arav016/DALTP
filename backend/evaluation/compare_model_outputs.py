@@ -5,6 +5,11 @@ from pathlib import Path
 
 from bert_score import score as bertscore_score
 from rouge_score import rouge_scorer
+from transformers import AutoTokenizer
+
+
+BERTSCORE_MAX_TOKENS = 510
+BERTSCORE_FALLBACK_MODELS = ["roberta-large", "distilroberta-base"]
 
 
 def load_jsonl(path):
@@ -27,6 +32,32 @@ def load_jsonl(path):
 
 def normalize_text(text):
     return " ".join(str(text or "").split()).strip()
+
+
+def truncate_with_tokenizer(texts, model_name, max_tokens=BERTSCORE_MAX_TOKENS):
+    tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+    truncated = []
+    for text in texts:
+        normalized = normalize_text(text)
+        token_ids = tokenizer.encode(
+            normalized,
+            add_special_tokens=False,
+            truncation=True,
+            max_length=max_tokens,
+        )
+        if not token_ids:
+            truncated.append("")
+            continue
+        truncated.append(tokenizer.decode(token_ids, skip_special_tokens=True).strip())
+    return truncated
+
+
+def bertscore_model_candidates(primary_model):
+    candidates = []
+    for model_name in [primary_model, *BERTSCORE_FALLBACK_MODELS]:
+        if model_name and model_name not in candidates:
+            candidates.append(model_name)
+    return candidates
 
 
 def split_units(text):
@@ -117,18 +148,34 @@ def evaluate_system(system_name, prediction_map, benchmark_map, bertscore_model,
     references = [benchmark_map[sample_id]["reference"] for sample_id in ordered_ids]
     predictions = [prediction_map[sample_id] for sample_id in ordered_ids]
 
-    print(
-        f"Running BERTScore for {system_name} on {len(ordered_ids)} samples using {bertscore_model}.",
-        flush=True,
-    )
-    _, _, bert_f1 = bertscore_score(
-        predictions,
-        references,
-        lang="en",
-        model_type=bertscore_model,
-        verbose=False,
-    )
-    print(f"Finished BERTScore for {system_name}.", flush=True)
+    bert_f1_values = None
+    bertscore_status = "available"
+    selected_bertscore_model = None
+    last_bertscore_error = None
+    for candidate_model in bertscore_model_candidates(bertscore_model):
+        print(f"Running BERTScore for {system_name} on {len(ordered_ids)} samples using {candidate_model}.", flush=True)
+        try:
+            bertscore_predictions = truncate_with_tokenizer(predictions, candidate_model)
+            bertscore_references = truncate_with_tokenizer(references, candidate_model)
+            _, _, bert_f1 = bertscore_score(
+                bertscore_predictions,
+                bertscore_references,
+                lang="en",
+                model_type=candidate_model,
+                verbose=False,
+                batch_size=4,
+            )
+            bert_f1_values = [float(value) for value in bert_f1]
+            selected_bertscore_model = candidate_model
+            print(f"Finished BERTScore for {system_name} using {candidate_model}.", flush=True)
+            break
+        except Exception as exc:
+            last_bertscore_error = exc
+            print(f"BERTScore attempt failed for {system_name} using {candidate_model}: {type(exc).__name__}.", flush=True)
+    if bert_f1_values is None:
+        bertscore_status = "unavailable"
+        error_name = type(last_bertscore_error).__name__ if last_bertscore_error else "unknown error"
+        print(f"BERTScore unavailable for {system_name}: {error_name}. Continuing with ROUGE-L and Fact Coverage.", flush=True)
 
     examples = []
     metric_totals = {
@@ -142,10 +189,11 @@ def evaluate_system(system_name, prediction_map, benchmark_map, bertscore_model,
         prediction = prediction_map[sample_id]
         rouge_l = scorer.score(reference, prediction)["rougeL"].fmeasure
         fact_coverage = fact_coverage_score(reference, prediction, scorer, fact_threshold)
-        bert_f1_value = float(bert_f1[index])
+        bert_f1_value = bert_f1_values[index] if bert_f1_values is not None else None
 
         metric_totals["rouge_l"] += rouge_l
-        metric_totals["bertscore_f1"] += bert_f1_value
+        if bert_f1_value is not None:
+            metric_totals["bertscore_f1"] += bert_f1_value
         metric_totals["fact_coverage"] += fact_coverage
 
         examples.append(
@@ -156,7 +204,7 @@ def evaluate_system(system_name, prediction_map, benchmark_map, bertscore_model,
                 "prediction": prediction,
                 "metrics": {
                     "ROUGE-L": round(rouge_l, 4),
-                    "BERTScore F1": round(bert_f1_value, 4),
+                    "BERTScore F1": round(bert_f1_value, 4) if bert_f1_value is not None else None,
                     "Fact Coverage": round(fact_coverage, 4),
                 },
             }
@@ -166,7 +214,9 @@ def evaluate_system(system_name, prediction_map, benchmark_map, bertscore_model,
     summary = {
         "samples_scored": count,
         "ROUGE-L": round(metric_totals["rouge_l"] / count, 4),
-        "BERTScore F1": round(metric_totals["bertscore_f1"] / count, 4),
+        "BERTScore F1": round(metric_totals["bertscore_f1"] / count, 4) if bert_f1_values is not None else None,
+        "BERTScore Status": bertscore_status,
+        "BERTScore Model": selected_bertscore_model,
         "Fact Coverage": round(metric_totals["fact_coverage"] / count, 4),
     }
 
@@ -257,7 +307,7 @@ def parse_args():
     parser.add_argument("--output-dir", required=True, help="Directory where evaluation files will be written.")
     parser.add_argument(
         "--bertscore-model",
-        default="microsoft/deberta-xlarge-mnli",
+        default="roberta-large",
         help="Encoder model used by BERTScore.",
     )
     parser.add_argument(

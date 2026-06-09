@@ -20,6 +20,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 APP_NAME = "daltp-evaluation-service"
 HF_CACHE_DIR = "/cache/huggingface"
 MODAL_EVAL_GPU = "T4"
+MODAL_SCALEDOWN_WINDOW_SECONDS = 5
 
 app = modal.App(APP_NAME)
 hf_cache_volume = modal.Volume.from_name("daltp-hf-cache", create_if_missing=True)
@@ -265,7 +266,9 @@ async def generate_predictions(payload: EvalRequest) -> dict[str, Any]:
     image=image,
     gpu=MODAL_EVAL_GPU,
     timeout=60 * 60,
-    scaledown_window=10 * 60,
+    # Modal owns container shutdown. Keep the GPU warm only briefly after a
+    # response so paired fine-tuned modes can reuse it, then scale to zero.
+    scaledown_window=MODAL_SCALEDOWN_WINDOW_SECONDS,
     volumes={HF_CACHE_DIR: hf_cache_volume},
     secrets=[hf_secret],
 )
