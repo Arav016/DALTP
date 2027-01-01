@@ -1,6 +1,18 @@
-﻿import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 const AUTH_TOKEN_KEY = "daltp.authToken";
+// The visitor's own OpenRouter key. Kept in this browser only (sessionStorage,
+// or localStorage when "Remember on this device" is ticked) and sent to the
+// DALTP API only on the requests that need it. The server never stores it.
+const OPENROUTER_KEY_STORAGE = "daltp.openRouterKey";
+const OPENROUTER_KEY_PATTERN = /^sk-or-[A-Za-z0-9_-]{16,200}$/;
+// Where the DALTP API lives. Empty in development (Vite proxies /api). On the
+// public site it is the Render address, set as VITE_API_BASE_URL in Vercel.
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
+
+function apiUrl(path) {
+  return path.startsWith("/api/") ? `${API_BASE_URL}${path}` : path;
+}
 
 const initialDashboard = {
   stats: [
@@ -87,6 +99,7 @@ const topNavItems = [
   { id: "models", label: "Models" },
   { id: "evaluation", label: "Evaluation" },
   { id: "datasets", label: "Datasets" },
+  { id: "settings", label: "Settings" },
 ];
 
 const sidebarSections = [
@@ -105,6 +118,10 @@ const sidebarSections = [
       { id: "datasets", label: "Dataset registry", dot: "idle" },
     ],
   },
+  {
+    title: "Account",
+    items: [{ id: "settings", label: "OpenRouter key", dot: "idle" }],
+  },
 ];
 
 function App() {
@@ -114,6 +131,15 @@ function App() {
   const [authError, setAuthError] = useState("");
   const [authWorking, setAuthWorking] = useState(false);
   const [authForm, setAuthForm] = useState({ name: "", email: "", password: "" });
+  const [openRouterKey, setOpenRouterKey] = useState(
+    () => sessionStorage.getItem(OPENROUTER_KEY_STORAGE) ?? localStorage.getItem(OPENROUTER_KEY_STORAGE) ?? ""
+  );
+  const [rememberKey, setRememberKey] = useState(() => Boolean(localStorage.getItem(OPENROUTER_KEY_STORAGE)));
+  const [keyDraft, setKeyDraft] = useState("");
+  const [keyStatus, setKeyStatus] = useState(null);
+  const [keyError, setKeyError] = useState("");
+  const [checkingKey, setCheckingKey] = useState(false);
+  const [downloadingKit, setDownloadingKit] = useState(false);
   const [activeScreen, setActiveScreen] = useState("overview");
   const [apiStatus, setApiStatus] = useState("connecting");
   const [isBootLoading, setIsBootLoading] = useState(true);
@@ -189,8 +215,11 @@ function App() {
     modelId: "",
     runBase: true,
     runRag: true,
-    runFineTuned: true,
-    runFineTunedRag: true,
+    runFineTuned: false,
+    runFineTunedRag: false,
+    fineTunedSource: "colab",
+    fineTunedFile: null,
+    fineTunedRagFile: null,
   });
   const [modelImportForm, setModelImportForm] = useState({
     name: "",
@@ -352,6 +381,11 @@ function App() {
 
   const qaDatasets = datasets.filter((dataset) => dataset.kind === "qa");
   const instructionDatasets = datasets.filter((dataset) => dataset.kind === "instruction");
+  const features = options.features ?? {};
+  const hasOpenRouterKey = Boolean(openRouterKey) || Boolean(features.serverOpenRouterKey);
+  const modalFineTunedAvailable = (features.fineTunedSources ?? []).includes("modal");
+  const useModalForFineTuned = modalFineTunedAvailable && evaluationForm.fineTunedSource === "modal";
+  const bertscoreStatus = features.bertscore?.status ?? "available";
   const benchmarkDatasets = datasets.filter((dataset) => dataset.kind === "benchmark");
   const corpusDatasets = datasets.filter((dataset) => dataset.kind === "corpus");
   const uploadSummaryText = datasetUpload.files.length
@@ -380,6 +414,53 @@ function App() {
     setToasts((current) => current.filter((item) => item.id !== id));
   }
 
+  function saveOpenRouterKey(value, remember) {
+    sessionStorage.removeItem(OPENROUTER_KEY_STORAGE);
+    localStorage.removeItem(OPENROUTER_KEY_STORAGE);
+    if (value) {
+      (remember ? localStorage : sessionStorage).setItem(OPENROUTER_KEY_STORAGE, value);
+    }
+    setOpenRouterKey(value);
+    setKeyStatus(null);
+  }
+
+  function handleSaveKey(event) {
+    event.preventDefault();
+    setKeyError("");
+    const value = keyDraft.trim();
+    if (!OPENROUTER_KEY_PATTERN.test(value)) {
+      setKeyError("That doesn't look like an OpenRouter key. OpenRouter keys start with sk-or-.");
+      return;
+    }
+    saveOpenRouterKey(value, rememberKey);
+    setKeyDraft("");
+    pushToast("success", "OpenRouter key saved in this browser.");
+  }
+
+  function handleRemoveKey() {
+    saveOpenRouterKey("", false);
+    setRememberKey(false);
+    setKeyError("");
+    pushToast("success", "OpenRouter key removed from this browser.");
+  }
+
+  async function handleCheckKey() {
+    setKeyError("");
+    setCheckingKey(true);
+    try {
+      const response = await authFetch("/api/openrouter/key-status", { method: "POST", withKey: true });
+      if (!response.ok) {
+        throw new Error(await safeErrorMessage(response));
+      }
+      const payload = await response.json();
+      setKeyStatus(payload);
+    } catch (error) {
+      setKeyError(error.message || "The key check failed.");
+    } finally {
+      setCheckingKey(false);
+    }
+  }
+
   function clearAuthState() {
     localStorage.removeItem(AUTH_TOKEN_KEY);
     setAuthToken("");
@@ -388,15 +469,19 @@ function App() {
   }
 
   async function authFetch(url, options = {}, activeToken = authToken) {
-    const headers = new Headers(options.headers ?? {});
+    const { withKey, ...fetchOptions } = options;
+    const headers = new Headers(fetchOptions.headers ?? {});
     if (activeToken) {
       headers.set("Authorization", `Bearer ${activeToken}`);
     }
-    if (options.body && !(options.body instanceof FormData) && !headers.has("Content-Type")) {
+    if (withKey && openRouterKey) {
+      headers.set("X-OpenRouter-Key", openRouterKey);
+    }
+    if (fetchOptions.body && !(fetchOptions.body instanceof FormData) && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
 
-    const response = await fetch(url, { ...options, headers });
+    const response = await fetch(apiUrl(url), { ...fetchOptions, headers });
     if (response.status === 401) {
       clearAuthState();
       throw new Error("Your session expired. Please sign in again.");
@@ -414,7 +499,7 @@ function App() {
 
     setAuthToken(storedToken);
     try {
-      const response = await fetch("/api/auth/me", {
+      const response = await fetch(apiUrl("/api/auth/me"), {
         headers: { Authorization: `Bearer ${storedToken}` },
       });
       if (!response.ok) {
@@ -467,7 +552,7 @@ function App() {
               password: authForm.password,
             };
 
-      const response = await fetch(endpoint, {
+      const response = await fetch(apiUrl(endpoint), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -499,6 +584,9 @@ function App() {
       // Clear local auth state even if the backend session is already gone.
     } finally {
       clearAuthState();
+      // Signing out also removes the OpenRouter key from this browser.
+      saveOpenRouterKey("", false);
+      setRememberKey(false);
       setSummary(initialSummary);
       setBundles([]);
       setSelectedBundleId(null);
@@ -879,6 +967,10 @@ function App() {
       setGenerationError("Choose source documents before generating a dataset.");
       return;
     }
+    if (!hasOpenRouterKey && (datasetGeneration.kind !== "corpus" || datasetGeneration.ingestToPgvector)) {
+      setGenerationError("This step runs on your OpenRouter key. Add it under Settings first.");
+      return;
+    }
 
     setGeneratingDataset(true);
     try {
@@ -889,6 +981,7 @@ function App() {
 
       const response = await authFetch("/api/datasets/generate", {
         method: "POST",
+        withKey: true,
         body: JSON.stringify({
           name: datasetGeneration.name,
           kind: datasetGeneration.kind,
@@ -1031,10 +1124,15 @@ function App() {
     setGenerationError("");
     setUploadError("");
     setBundleSuccess("");
+    if (!hasOpenRouterKey) {
+      setGenerationError("Preparing a corpus for RAG search makes embeddings on your OpenRouter key. Add it under Settings first.");
+      return;
+    }
     setIngestingDatasetId(dataset.id);
     try {
       const response = await authFetch(`/api/datasets/${dataset.id}/ingest-pgvector`, {
         method: "POST",
+        withKey: true,
         body: JSON.stringify({
           collectionName: chosenCollection.trim(),
           chunkSize: 1000,
@@ -1174,16 +1272,46 @@ function App() {
       setEvaluationError("Choose a corpus dataset for RAG evaluation.");
       return;
     }
-    if ((evaluationForm.runFineTuned || evaluationForm.runFineTunedRag) && !evaluationForm.modelId) {
+    if (!evaluationForm.runBase && !evaluationForm.runRag && !evaluationForm.runFineTuned && !evaluationForm.runFineTunedRag) {
+      setEvaluationError("Choose at least one system to score.");
+      return;
+    }
+    if (useModalForFineTuned && (evaluationForm.runFineTuned || evaluationForm.runFineTunedRag) && !evaluationForm.modelId) {
       setEvaluationError("Choose a model artifact for fine-tuned evaluation.");
+      return;
+    }
+    if (!useModalForFineTuned && evaluationForm.runFineTuned && !evaluationForm.fineTunedFile) {
+      setEvaluationError("Upload the Fine-tuned answers file from the Colab kit, or leave Fine-tuned out.");
+      return;
+    }
+    if (!useModalForFineTuned && evaluationForm.runFineTunedRag && !evaluationForm.fineTunedRagFile) {
+      setEvaluationError("Upload the Fine-tuned + RAG answers file from the Colab kit, or leave Fine-tuned + RAG out.");
+      return;
+    }
+    if ((evaluationForm.runBase || evaluationForm.runRag) && !hasOpenRouterKey) {
+      setEvaluationError("Base and RAG answers run on your OpenRouter key. Add it under Settings first.");
       return;
     }
 
     setCreatingEvaluationJob(true);
     try {
+      const { fineTunedFile, fineTunedRagFile, ...formFields } = evaluationForm;
+      const body = {
+        ...formFields,
+        fineTunedSource: useModalForFineTuned ? "modal" : "colab",
+        fineTunedPredictions:
+          !useModalForFineTuned && evaluationForm.runFineTuned && fineTunedFile
+            ? await buildUploadFilePayload({ file: fineTunedFile, relativePath: fineTunedFile.name })
+            : null,
+        fineTunedRagPredictions:
+          !useModalForFineTuned && evaluationForm.runFineTunedRag && fineTunedRagFile
+            ? await buildUploadFilePayload({ file: fineTunedRagFile, relativePath: fineTunedRagFile.name })
+            : null,
+      };
       const response = await authFetch("/api/evaluation/jobs", {
         method: "POST",
-        body: JSON.stringify(evaluationForm),
+        withKey: true,
+        body: JSON.stringify(body),
       });
       if (!response.ok) {
         const detail = await safeErrorMessage(response);
@@ -1198,6 +1326,62 @@ function App() {
       setEvaluationError(error.message || "Evaluation launch failed.");
     } finally {
       setCreatingEvaluationJob(false);
+    }
+  }
+
+  async function handleDownloadColabKit() {
+    setEvaluationError("");
+    setEvaluationNotice("");
+    const modes = [
+      evaluationForm.runFineTuned ? "fine_tuned" : null,
+      evaluationForm.runFineTunedRag ? "fine_tuned_rag" : null,
+    ].filter(Boolean);
+    if (!evaluationForm.benchmarkDatasetId) {
+      setEvaluationError("Choose a benchmark dataset before making the Colab kit.");
+      return;
+    }
+    if (!modes.length) {
+      setEvaluationError("Pick Fine-tuned and/or Fine-tuned + RAG first.");
+      return;
+    }
+    if (modes.includes("fine_tuned_rag") && !evaluationForm.corpusDatasetId) {
+      setEvaluationError("Fine-tuned + RAG needs a corpus dataset for its context.");
+      return;
+    }
+    if (modes.includes("fine_tuned_rag") && !hasOpenRouterKey) {
+      setEvaluationError("Looking up RAG context uses your OpenRouter key for embeddings. Add it under Settings first.");
+      return;
+    }
+    setDownloadingKit(true);
+    try {
+      const response = await authFetch("/api/evaluation/colab-kit", {
+        method: "POST",
+        withKey: true,
+        body: JSON.stringify({
+          benchmarkDatasetId: evaluationForm.benchmarkDatasetId,
+          corpusDatasetId: evaluationForm.corpusDatasetId || null,
+          modes,
+        }),
+      });
+      if (!response.ok) {
+        throw new Error(await safeErrorMessage(response));
+      }
+      const blob = await response.blob();
+      const disposition = response.headers.get("Content-Disposition") || "";
+      const match = disposition.match(/filename="([^"]+)"/);
+      const objectUrl = window.URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = objectUrl;
+      anchor.download = match ? match[1] : "daltp-colab-kit.zip";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.URL.revokeObjectURL(objectUrl);
+      setEvaluationNotice("Colab kit downloaded. Open DALTP_colab.ipynb from it in Colab, then upload the answers here.");
+    } catch (error) {
+      setEvaluationError(error.message || "The Colab kit couldn't be made.");
+    } finally {
+      setDownloadingKit(false);
     }
   }
 
@@ -1883,8 +2067,15 @@ function App() {
                     {modelError ? <div className="form-message error">{modelError}</div> : null}
                     {bundleSuccess && !bundleError && !uploadError ? <div className="form-message success">{bundleSuccess}</div> : null}
 
+                    {features.modelImport === false ? (
+                      <div className="field-empty-note">
+                        Model storage isn't set up on this DALTP server, so adapters can't be imported here. You don't
+                        need to import one to evaluate it: use the Colab kit on the Evaluation screen.
+                      </div>
+                    ) : null}
+
                     <div className="form-actions">
-                      <button type="submit" className="btn btn-primary" disabled={importingModel}>
+                      <button type="submit" className="btn btn-primary" disabled={importingModel || features.modelImport === false}>
                         {importingModel ? "Importing..." : "Import model"}
                       </button>
                       <button
@@ -2039,7 +2230,59 @@ function App() {
                     )}
                   </FormField>
 
-                  {evaluationForm.runFineTuned || evaluationForm.runFineTunedRag ? (
+                  <FormField label="Systems to score">
+                    <div className="choice-grid two">
+                      {[
+                        ["runBase", "Base", "Answered by Llama 3.1 8B on your OpenRouter key"],
+                        ["runRag", "RAG", "Base model plus your corpus, on your OpenRouter key"],
+                        ["runFineTuned", "Fine-tuned", useModalForFineTuned ? "Your adapter on DALTP's GPU worker" : "Your adapter, answered in Colab"],
+                        ["runFineTunedRag", "Fine-tuned + RAG", useModalForFineTuned ? "Adapter plus corpus on DALTP's GPU worker" : "Adapter plus corpus, answered in Colab"],
+                      ].map(([field, label, detail]) => (
+                        <button
+                          key={field}
+                          type="button"
+                          className={`choice-card ${evaluationForm[field] ? "selected" : ""}`}
+                          onClick={() => {
+                            setEvaluationForm((current) => ({ ...current, [field]: !current[field] }));
+                            setEvaluationNotice("");
+                          }}
+                        >
+                          <strong>{label}</strong>
+                          <span>{evaluationForm[field] ? detail : "Left out of this run"}</span>
+                        </button>
+                      ))}
+                    </div>
+                    {(evaluationForm.runBase || evaluationForm.runRag) && !hasOpenRouterKey ? (
+                      <div className="field-empty-note">
+                        Base and RAG need your OpenRouter key.{" "}
+                        <button type="button" className="upload-link-btn" onClick={() => setActiveScreen("settings")}>
+                          Add it in Settings
+                        </button>
+                      </div>
+                    ) : null}
+                  </FormField>
+
+                  {(evaluationForm.runFineTuned || evaluationForm.runFineTunedRag) && modalFineTunedAvailable ? (
+                    <FormField label="Fine-tuned answers from">
+                      <div className="pill-row">
+                        {[
+                          ["colab", "Colab (your GPU)"],
+                          ["modal", "DALTP's GPU worker"],
+                        ].map(([value, label]) => (
+                          <button
+                            key={value}
+                            type="button"
+                            className={`pill-button ${evaluationForm.fineTunedSource === value ? "selected" : ""}`}
+                            onClick={() => setEvaluationForm((current) => ({ ...current, fineTunedSource: value }))}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </FormField>
+                  ) : null}
+
+                  {(evaluationForm.runFineTuned || evaluationForm.runFineTunedRag) && useModalForFineTuned ? (
                     <FormField label="Model artifact for fine-tuned modes">
                       {deployableEvaluationModels.length ? (
                         <CustomSelect
@@ -2057,32 +2300,44 @@ function App() {
                     </FormField>
                   ) : null}
 
-                  <FormField label="Systems to score">
-                    <div className="choice-grid two">
-                      {[
-                        ["runBase", "Base"],
-                        ["runRag", "RAG"],
-                        ["runFineTuned", "Fine-tuned"],
-                        ["runFineTunedRag", "Fine-tuned + RAG"],
-                      ].map(([field, label]) => (
-                        <button
-                          key={field}
-                          type="button"
-                          className={`choice-card ${evaluationForm[field] ? "selected" : ""}`}
-                          onClick={() => {
-                            setEvaluationForm((current) => ({ ...current, [field]: !current[field] }));
-                            setEvaluationNotice("");
-                          }}
-                        >
-                          <strong>{label}</strong>
-                          <span>{evaluationForm[field] ? "Included in this run" : "Excluded from this run"}</span>
+                  {(evaluationForm.runFineTuned || evaluationForm.runFineTunedRag) && !useModalForFineTuned ? (
+                    <FormField label="Fine-tuned answers from Colab">
+                      <div className="colab-steps">
+                        <p>
+                          DALTP has no GPU of its own, so your adapter answers the benchmark on a free Colab GPU. Download
+                          the kit for this benchmark, run its notebook, then upload the answer files it gives you.
+                        </p>
+                        <button type="button" className="btn btn-outline btn-tight" onClick={handleDownloadColabKit} disabled={downloadingKit}>
+                          {downloadingKit ? "Making the kit..." : "Download Colab kit"}
                         </button>
-                      ))}
-                    </div>
+                        {[
+                          ["runFineTuned", "fineTunedFile", "Fine-tuned answers", "answers_fine_tuned.jsonl"],
+                          ["runFineTunedRag", "fineTunedRagFile", "Fine-tuned + RAG answers", "answers_fine_tuned_rag.jsonl"],
+                        ]
+                          .filter(([modeField]) => evaluationForm[modeField])
+                          .map(([, fileField, label, expected]) => (
+                            <label key={fileField} className="colab-upload">
+                              <span>{label}</span>
+                              <input
+                                type="file"
+                                accept=".jsonl,application/json,text/plain"
+                                onChange={(event) => {
+                                  const file = event.target.files?.[0] ?? null;
+                                  setEvaluationForm((current) => ({ ...current, [fileField]: file }));
+                                }}
+                              />
+                              <small>{evaluationForm[fileField] ? evaluationForm[fileField].name : `Choose ${expected}`}</small>
+                            </label>
+                          ))}
+                      </div>
+                    </FormField>
+                  ) : null}
+
+                  {bertscoreStatus === "paused" ? (
                     <div className="field-empty-note">
-                      Base and RAG predictions run through OpenRouter. Fine-tuned modes use your configured Modal evaluation endpoint.
+                      BERTScore is paused until next month (its monthly budget is used up). ROUGE-L and Fact Coverage still run.
                     </div>
-                  </FormField>
+                  ) : null}
 
                   {evaluationNotice ? <div className="form-message success">{evaluationNotice}</div> : null}
                   {evaluationError ? <div className="form-message error">{evaluationError}</div> : null}
@@ -2161,7 +2416,13 @@ function App() {
                           <tr key={system.name}>
                             <td><span className="metric-name">{prettifyLabel(system.name)}</span></td>
                             <td className="metric-val-ok">{formatMetric(system.metrics?.["ROUGE-L"])}</td>
-                            <td className="metric-val-good">{formatMetric(system.metrics?.["BERTScore F1"])}</td>
+                            <td className="metric-val-good">
+                              {system.metrics?.["BERTScore F1"] == null && system.metrics?.["BERTScore Status"] === "paused" ? (
+                                <span title="BERTScore was paused for this run because its monthly budget was used up.">Paused</span>
+                              ) : (
+                                formatMetric(system.metrics?.["BERTScore F1"])
+                              )}
+                            </td>
                             <td className="metric-val-ok">{formatMetric(system.metrics?.["Fact Coverage"])}</td>
                             <td>{system.metrics?.samples_scored ?? summary.benchmarkSize}</td>
                           </tr>
@@ -2173,6 +2434,79 @@ function App() {
                   <EmptyState text="Choose a completed scored run, or launch a new evaluation job to populate per-system metrics here." />
                 )}
             </Card>
+          </section>
+
+          <section className={`screen ${activeScreen === "settings" ? "active" : ""}`}>
+            <PageHeader
+              breadcrumb="Account / Settings"
+              title="OpenRouter"
+              emphasized="Key"
+              subtitle="DALTP runs dataset generation, embeddings, and base and RAG answers on your own OpenRouter key."
+            />
+
+            <div className="two-col settings-layout">
+              <Card
+                title={openRouterKey ? "Your key is saved in this browser" : "Add your OpenRouter key"}
+                subtitle={
+                  openRouterKey
+                    ? `Saved ${rememberKey ? "on this device" : "for this browser tab session"}: ${openRouterKey.slice(0, 9)}...${openRouterKey.slice(-4)}`
+                    : "Create one at openrouter.ai under Keys. Setting a credit limit on the key is a good idea."
+                }
+              >
+                <form className="form-grid" onSubmit={handleSaveKey}>
+                  <FormField label={openRouterKey ? "Replace key" : "OpenRouter key"}>
+                    <input
+                      className="text-input"
+                      type="password"
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={keyDraft}
+                      onChange={(event) => setKeyDraft(event.target.value)}
+                      placeholder="sk-or-v1-..."
+                    />
+                  </FormField>
+                  <label className="checkbox-row">
+                    <input type="checkbox" checked={rememberKey} onChange={(event) => setRememberKey(event.target.checked)} />
+                    <span>Remember on this device (otherwise it's forgotten when you close the tab)</span>
+                  </label>
+                  {keyError ? <div className="form-message error">{keyError}</div> : null}
+                  {keyStatus ? (
+                    <div className={`form-message ${keyStatus.valid ? "success" : "error"}`}>
+                      {keyStatus.valid
+                        ? [
+                            "OpenRouter accepted this key.",
+                            keyStatus.limitRemaining != null ? `Credit left on the key: $${keyStatus.limitRemaining.toFixed(2)}.` : null,
+                            keyStatus.usage != null ? `Used so far: $${keyStatus.usage.toFixed(2)}.` : null,
+                          ]
+                            .filter(Boolean)
+                            .join(" ")
+                        : keyStatus.message}
+                    </div>
+                  ) : null}
+                  <div className="form-actions">
+                    <button type="submit" className="btn btn-primary" disabled={!keyDraft.trim()}>
+                      Save key
+                    </button>
+                    <button type="button" className="btn btn-outline" onClick={handleCheckKey} disabled={!openRouterKey || checkingKey}>
+                      {checkingKey ? "Checking..." : "Check key"}
+                    </button>
+                    <button type="button" className="btn btn-danger" onClick={handleRemoveKey} disabled={!openRouterKey}>
+                      Remove key
+                    </button>
+                  </div>
+                </form>
+              </Card>
+
+              <Card title="How DALTP uses your key" subtitle="What is sent where, and what it costs.">
+                <ul className="plain-list">
+                  <li>The key stays in this browser. DALTP's server receives it only with the requests that need it and keeps it in memory for that job. It is never saved to the database or written to logs.</li>
+                  <li>It pays for dataset generation, embeddings ({features.embeddingModel ?? "openai/text-embedding-ada-002"}), and base and RAG answers ({features.evaluationModel ?? "meta-llama/llama-3.1-8b-instruct"}). These are cheap models: a 50-question evaluation usually costs a few cents.</li>
+                  <li>Fine-tuned answers run in your own Colab session, so they don't use the key.</li>
+                  <li>BERTScore runs on DALTP's own small budget.{bertscoreStatus === "paused" ? " It's used up for this month, so new runs skip BERTScore until next month." : ""}</li>
+                  <li>Signing out removes the key from this browser. You can also revoke it any time at openrouter.ai.</li>
+                </ul>
+              </Card>
+            </div>
           </section>
 
           <section className={`screen ${activeScreen === "datasets" ? "active" : ""}`}>
@@ -2499,6 +2833,15 @@ function App() {
                           retrieval namespace ready for later evaluation runs.
                         </div>
                       </>
+                    ) : null}
+
+                    {!hasOpenRouterKey && (datasetGeneration.kind !== "corpus" || datasetGeneration.ingestToPgvector) ? (
+                      <div className="field-empty-note">
+                        Generating this dataset uses your OpenRouter key.{" "}
+                        <button type="button" className="upload-link-btn" onClick={() => setActiveScreen("settings")}>
+                          Add it in Settings
+                        </button>
+                      </div>
                     ) : null}
 
                     {generationError ? <div className="form-message error">{generationError}</div> : null}

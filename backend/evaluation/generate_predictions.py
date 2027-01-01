@@ -6,6 +6,8 @@ from pathlib import Path
 import requests
 from openai import OpenAI
 
+from backend import credentials
+from backend.dataset.dataset_construction.QApair import allowed_generation_api_base
 from backend.dataset.ingestion import embed_db, embeddings
 
 
@@ -53,6 +55,8 @@ def validate_mode_args(args):
             raise ValueError("Configure a Modal evaluation endpoint before running fine-tuned evaluation.")
         if not args.adapter_url:
             raise ValueError("Provide --adapter-url for Modal fine-tuned evaluation.")
+    if args.provider == "kit" and args.mode not in {"fine_tuned", "fine_tuned_rag"}:
+        raise ValueError("Colab kits are only prepared for fine-tuned evaluation modes.")
     if args.provider == "openrouter" and not args.remote_model:
         raise ValueError("Provide a remote model name for OpenRouter evaluation.")
 
@@ -175,8 +179,8 @@ def build_prepared_samples(args, benchmark_samples):
 
 def build_openrouter_client(args):
     return OpenAI(
-        base_url=args.api_base,
-        api_key=args.api_key,
+        base_url=allowed_generation_api_base(args.api_base),
+        api_key=args.api_key or credentials.require_openrouter_key(),
         timeout=120.0,
     )
 
@@ -204,6 +208,27 @@ def generate_predictions_openrouter(args, prepared_samples, output_path):
             file_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             if index == total or index % 10 == 0:
                 print(f"Generated {index}/{total} predictions for {args.mode}.", flush=True)
+
+
+def write_colab_kit_prompts(args, prepared_samples, output_path):
+    """Write the exact prompts the fine-tuned model should answer.
+
+    These are the same prompts DALTP sent to its Modal GPU worker, so answers
+    generated in Colab score the same way.
+    """
+    with output_path.open("w", encoding="utf-8") as file_handle:
+        for prepared in prepared_samples:
+            record = {
+                "id": prepared["sample"]["id"],
+                "question": prepared["sample"]["question"],
+                "mode": args.mode,
+                "system_name": args.system_name,
+                "prompt": render_modal_prompt(prepared["messages"]),
+            }
+            if prepared["retrieved_chunks"]:
+                record["retrieved_context"] = prepared["retrieved_chunks"]
+            file_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    print(f"Generated {len(prepared_samples)}/{len(prepared_samples)} prompts for {args.mode}.", flush=True)
 
 
 def build_modal_payload(args, prepared_samples):
@@ -309,14 +334,18 @@ def parse_args():
     )
     parser.add_argument(
         "--provider",
-        choices=["openrouter", "modal"],
+        choices=["openrouter", "modal", "kit"],
         default="openrouter",
         help="Inference provider used to produce predictions.",
     )
     parser.add_argument("--base-model", required=True, help="Base Hugging Face model name or path.")
     parser.add_argument("--remote-model", default=default_openrouter_eval_model(), help="Remote model id used for OpenRouter evaluation.")
     parser.add_argument("--api-base", default=default_openrouter_api_base(), help="OpenAI-compatible API base used for OpenRouter evaluation.")
-    parser.add_argument("--api-key", default=os.getenv("OPENROUTER_API_KEY") or "EMPTY", help="API key used for OpenRouter evaluation.")
+    parser.add_argument(
+        "--api-key",
+        default=None,
+        help="API key for OpenRouter evaluation. Defaults to DALTP_OPENROUTER_KEY, or OPENROUTER_API_KEY when run on its own.",
+    )
     parser.add_argument("--adapter-url", help="Presigned URL for the fine-tuned adapter archive used by Modal.")
     parser.add_argument("--adapter-cache-key", help="Stable cache key for the fine-tuned adapter used by Modal.")
     parser.add_argument("--collection", help="pgvector namespace used for retrieval in RAG modes.")
@@ -345,6 +374,8 @@ def main():
         generate_predictions_openrouter(args, prepared_samples, output_path)
     elif args.provider == "modal":
         generate_predictions_modal(args, prepared_samples, output_path)
+    elif args.provider == "kit":
+        write_colab_kit_prompts(args, prepared_samples, output_path)
     else:
         raise ValueError(f"Unsupported prediction provider: {args.provider}")
 

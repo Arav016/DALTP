@@ -6,6 +6,7 @@ from pathlib import Path
 
 from openai import OpenAI
 
+from backend import credentials
 from backend.dataset.ingestion import data_ingestion as ingestion
 
 
@@ -144,13 +145,26 @@ def normalize_entries(entries):
 
 
 def default_generation_api_base() -> str:
-    return os.getenv("OPENROUTER_API_BASE") or "https://openrouter.ai/api/v1"
+    return os.getenv("OPENROUTER_API_BASE") or credentials.OPENROUTER_API_BASE
+
+
+def allowed_generation_api_base(api_base=None) -> str:
+    """The API base to call. Inside the API server it is always the configured
+    OpenRouter base (a visitor's key must never be sent anywhere else), unless
+    DALTP_ALLOW_CUSTOM_API_BASE=1."""
+    default_base = default_generation_api_base()
+    if not api_base:
+        return default_base
+    if os.getenv("DALTP_API_SERVER") and os.getenv("DALTP_ALLOW_CUSTOM_API_BASE", "").strip().lower() not in {"1", "true", "yes"}:
+        return default_base
+    return api_base
 
 
 def build_generation_client(api_base=None):
     return OpenAI(
-        base_url=api_base or default_generation_api_base(),
-        api_key=os.getenv("OPENROUTER_API_KEY") or "EMPTY",
+        base_url=allowed_generation_api_base(api_base),
+        api_key=credentials.require_openrouter_key(),
+        timeout=120.0,
     )
 
 

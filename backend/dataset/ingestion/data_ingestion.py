@@ -1,6 +1,7 @@
 import argparse
 import csv
 import json
+import os
 import fitz
 from backend.dataset.ingestion import embed_db
 from backend.dataset.ingestion import embeddings as embed
@@ -13,6 +14,22 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 load_dotenv()
 
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".txt", ".csv", ".xlsx"}
+
+def max_chunks_per_collection():
+    try:
+        return int(os.getenv("DALTP_MAX_CHUNKS_PER_COLLECTION") or 2000)
+    except ValueError:
+        return 2000
+
+
+def enforce_chunk_limit(chunk_count):
+    limit = max_chunks_per_collection()
+    if limit > 0 and chunk_count > limit:
+        raise ValueError(
+            f"This corpus splits into {chunk_count} chunks, more than the limit of {limit}. "
+            "Use fewer or shorter documents, or a larger chunk size."
+        )
+
 
 def ingest_documents(
     input_path,
@@ -41,6 +58,7 @@ def ingest_documents(
     if not chunks:
         raise ValueError("No text chunks were created from the supplied documents.")
 
+    enforce_chunk_limit(len(chunks))
     first_embedding = embed.generate_embeddings([chunks[0]["text"]])[0]
     embed_db.check_collection(collection_name, len(first_embedding))
     
@@ -91,6 +109,7 @@ def ingest_jsonl_dataset(
     if not chunks:
         raise ValueError(f"No usable text records found in '{input_path}'.")
 
+    enforce_chunk_limit(len(chunks))
     first_embedding = embed.generate_embeddings([chunks[0]["text"]])[0]
     embed_db.check_collection(collection_name, len(first_embedding))
 

@@ -1,0 +1,46 @@
+# Render Blueprint for the DALTP API (free plan). In Render: New, Blueprint,
+# pick this repo, and fill in the values marked sync: false.
+services:
+  - type: web
+    name: daltp-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-api.txt
+    startCommand: uvicorn backend.api.app:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips='*'
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.7
+      # Metadata and pgvector (Neon Postgres)
+      - key: DATABASE_URL
+        sync: false
+      # Dataset, report and run-bundle files (Supabase Storage)
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_DATASETS_BUCKET
+        value: datasets
+      - key: SUPABASE_EVALUATIONS_BUCKET
+        value: eval-reports
+      - key: SUPABASE_RUN_BUNDLES_BUCKET
+        value: run-history
+      # The site's address, for CORS (e.g. https://daltp.vercel.app)
+      - key: DALTP_CORS_ORIGINS
+        sync: false
+      # BERTScore on the Modal CPU worker, capped at $0.80 a month
+      - key: DALTP_BERTSCORE_BACKEND
+        value: modal
+      - key: DALTP_BERTSCORE_MODAL_URL
+        sync: false
+      - key: DALTP_MODAL_PROXY_TOKEN_ID
+        sync: false
+      - key: DALTP_MODAL_PROXY_TOKEN_SECRET
+        sync: false
+      - key: DALTP_BERTSCORE_MONTHLY_CAP_USD
+        value: "0.80"
+      # One job at a time fits in the free plan's 512 MB
+      - key: DALTP_MAX_CONCURRENT_JOBS
+        value: "1"
+      # Visitors bring their own OpenRouter key. Do not add OPENROUTER_API_KEY here.

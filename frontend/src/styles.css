@@ -1978,3 +1978,59 @@ button {
     justify-content: space-between;
   }
 }
+
+
+/* OpenRouter key settings and the Colab flow */
+.settings-layout {
+  align-items: start;
+}
+
+.checkbox-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 13px;
+  color: var(--ink-mid);
+}
+
+.checkbox-row input {
+  margin-top: 3px;
+}
+
+.plain-list {
+  margin: 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 10px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.colab-steps {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+
+.colab-steps p {
+  margin: 0;
+  color: var(--ink-mid);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.colab-upload {
+  display: grid;
+  gap: 4px;
+  width: 100%;
+  font-size: 13px;
+}
+
+.colab-upload span {
+  font-weight: 600;
+}
+
+.colab-upload small {
+  color: var(--ink-light);
+  overflow-wrap: anywhere;
+}

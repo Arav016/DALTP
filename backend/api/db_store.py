@@ -197,6 +197,17 @@ def ensure_tables() -> None:
             cur.execute("ALTER TABLE daltp_eval_runs ADD COLUMN IF NOT EXISTS archive_path TEXT;")
             cur.execute("ALTER TABLE daltp_eval_runs ADD COLUMN IF NOT EXISTS manifest_json TEXT;")
             cur.execute("ALTER TABLE daltp_eval_runs ADD COLUMN IF NOT EXISTS summary_json TEXT;")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daltp_usage (
+                    period TEXT NOT NULL,
+                    meter TEXT NOT NULL,
+                    usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (period, meter)
+                );
+                """
+            )
 
 
 def upsert_user(user: dict[str, Any]) -> None:
@@ -961,6 +972,84 @@ def delete_eval_run(run_id: str, owner_id: str) -> None:
     with connection() as conn:
         with conn.cursor() as cur:
             cur.execute("DELETE FROM daltp_eval_runs WHERE id = %s AND owner_id = %s;", (run_id, owner_id))
+
+
+def reserve_usage(period: str, meter: str, amount_usd: float, cap_usd: float) -> bool:
+    """Add amount_usd to a meter only if the total stays within cap_usd.
+
+    One UPDATE with the cap in its WHERE clause, so two jobs reserving at the
+    same time can't both squeeze past the cap. Returns False when it would not fit.
+    """
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO daltp_usage (period, meter, usd) VALUES (%s, %s, 0) ON CONFLICT (period, meter) DO NOTHING;",
+                (period, meter),
+            )
+            cur.execute(
+                """
+                UPDATE daltp_usage
+                SET usd = usd + %s, updated_at = NOW()
+                WHERE period = %s AND meter = %s AND usd + %s <= %s
+                RETURNING usd;
+                """,
+                (amount_usd, period, meter, amount_usd, cap_usd),
+            )
+            return cur.fetchone() is not None
+
+
+def adjust_usage(period: str, meter: str, delta_usd: float) -> None:
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE daltp_usage
+                SET usd = GREATEST(usd + %s, 0), updated_at = NOW()
+                WHERE period = %s AND meter = %s;
+                """,
+                (delta_usd, period, meter),
+            )
+
+
+def get_usage(period: str, meter: str) -> float:
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT usd FROM daltp_usage WHERE period = %s AND meter = %s;", (period, meter))
+            row = cur.fetchone()
+    return float(row[0]) if row else 0.0
+
+
+def fail_unfinished_jobs(error: str, updated_at: str) -> int:
+    """Mark queued or running jobs as failed (used at start-up: a restart ends
+    every background job, so nothing is still running)."""
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE daltp_jobs
+                SET status = 'failed', error = %s, updated_at = %s
+                WHERE status IN ('queued', 'running');
+                """,
+                (error, updated_at),
+            )
+            return cur.rowcount or 0
+
+
+def count_unfinished_jobs(owner_id: str) -> int:
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT COUNT(*) FROM daltp_jobs WHERE owner_id = %s AND status IN ('queued', 'running');",
+                (owner_id,),
+            )
+            row = cur.fetchone()
+    return int(row[0]) if row else 0
+
+
+def delete_expired_sessions(older_than_iso: str) -> None:
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM daltp_sessions WHERE last_seen_at < %s;", (older_than_iso,))
 
 
 def initialize_metadata_store() -> None:

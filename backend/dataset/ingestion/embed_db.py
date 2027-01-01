@@ -126,7 +126,7 @@ def upsert(collection_name, chunks, embeddings):
                         page = EXCLUDED.page;
                     """,
                     (
-                        build_point_id(chunk),
+                        build_point_id(chunk, collection_name),
                         collection_name,
                         vector_literal(embedding),
                         chunk["text"],
@@ -173,7 +173,19 @@ def search(collection_name, query_vector, limit=3):
     ]
 
 
-def build_point_id(chunk):
-    raw_key = f"{chunk['source']}:{chunk['page']}:{chunk['text']}"
+def build_point_id(chunk, collection_name=None):
+    # The collection is part of the id so the same text in two collections (two
+    # accounts, say) gets two rows instead of one row being moved between them.
+    prefix = f"{collection_name}:" if collection_name else ""
+    raw_key = f"{prefix}{chunk['source']}:{chunk['page']}:{chunk['text']}"
     digest = hashlib.md5(raw_key.encode("utf-8")).hexdigest()
     return str(uuid.uuid5(uuid.NAMESPACE_URL, digest))
+
+
+def delete_collection(collection_name):
+    """Remove a collection's vectors and its registry row."""
+    ensure_store()
+    with get_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute(f"DELETE FROM {PGVECTOR_TABLE} WHERE collection_name = %s;", (collection_name,))
+            cursor.execute(f"DELETE FROM {PGVECTOR_COLLECTIONS_TABLE} WHERE name = %s;", (collection_name,))

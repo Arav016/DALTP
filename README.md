@@ -44,6 +44,10 @@ DALTP, the **Domain Adaptive LLM Training Platform**, is a practical end-to-end 
   - User-scoped uploaded datasets and prepared run bundles
 - **Execution mode**
   - Colab-assisted workflow for GPU training handoff
+  - Colab kit for generating fine-tuned answers on a free Colab GPU
+- **Public mode**
+  - Visitors use their own OpenRouter key; the server never stores it
+  - Per-account limits, rate-limited sign-up and login, and a monthly cap on hosted BERTScore
 
 ## Current Stack
 
@@ -159,6 +163,8 @@ Install Python dependencies from the repo root:
 pip install -r requirements.txt
 ```
 
+`requirements-api.txt` is a slimmer set for hosting the API only (no PyTorch). Copy `.env.example` to `.env` and fill it in.
+
 ## Backend API
 
 Run the FastAPI backend from the repo root:
@@ -167,115 +173,47 @@ Run the FastAPI backend from the repo root:
 uvicorn backend.api.app:app --reload
 ```
 
-### OpenRouter Generation Setup
+### OpenRouter keys
 
-DALTP uses **OpenRouter** for QA / instruction / benchmark generation through its OpenAI-compatible API.
+DALTP uses **OpenRouter** for dataset generation, embeddings, and `base` / `rag` evaluation.
 
-Set these environment variables in your backend environment:
+- **In the web app**, each user adds their own key under **Settings → OpenRouter key**. It is kept in their browser, sent with each request that needs it, used only for that job, and never written to the database, logs, or job files. Users should set a credit limit on the key in OpenRouter.
+- **The command-line scripts** use `OPENROUTER_API_KEY` from `.env`.
+- The API server ignores `OPENROUTER_API_KEY` unless `DALTP_SERVER_OPENROUTER_KEY_FALLBACK=1`. Only set that on a private install.
 
-```env
-OPENROUTER_API_KEY=your_openrouter_api_key
-OPENROUTER_API_BASE=https://openrouter.ai/api/v1
-OPENROUTER_MODEL=openrouter/auto
-```
+Embeddings default to `openai/text-embedding-ada-002` through OpenRouter. Set `DALTP_EMBEDDINGS_PROVIDER=azure` to use Azure OpenAI instead.
 
-Notes:
+### Evaluation
 
-- this is only for the **generation** path
-- embeddings for pgvector / RAG can still remain on your Azure embeddings setup
-- the dataset construction backend talks to OpenRouter through the standard OpenAI-compatible client path
+- `base` and `rag`: answered through OpenRouter with the user's key.
+- `fine_tuned` and `fine_tuned_rag`: answered on a GPU in one of two ways:
+  - **Colab kit (default):** **Download Colab kit** on the Evaluate screen gives a zip with the prompts (RAG context already included), a notebook, and a script. Run it on a free Colab T4 with your adapter, then upload the `answers_*.jsonl` files back to DALTP for scoring.
+  - **Modal GPU worker (optional, private installs):** set `MODAL_EVAL_ENDPOINT` to a deployed `backend/evaluation/modal_service.py`. DALTP then sends prompts and a signed adapter URL to Modal.
 
-### Evaluation Providers
+Scoring:
 
-DALTP's evaluation pipeline now assumes this split:
+- `ROUGE-L` and `Fact Coverage` always run on the API server.
+- `BERTScore F1` depends on `DALTP_BERTSCORE_BACKEND`:
+  - `local`: runs in-process (needs PyTorch).
+  - `modal`: runs on a small CPU worker, `backend/evaluation/modal_bertscore.py`, protected by a Modal proxy auth token. Spending is capped by `DALTP_BERTSCORE_MONTHLY_CAP_USD` (default $0.80). When the cap is reached, or the budget can't be checked, BERTScore shows as **Paused** and the other scores still appear.
+  - `paused` / `off`: skipped.
 
-- `base` and `rag`
-  - OpenRouter-backed inference
-- `fine_tuned` and `fine_tuned_rag`
-  - Modal-backed inference using a fine-tuned adapter stored in DALTP-managed Azure Blob model storage
-
-Set these backend environment variables for evaluation:
-
-```env
-OPENROUTER_API_KEY=your_openrouter_api_key
-OPENROUTER_API_BASE=https://openrouter.ai/api/v1
-OPENROUTER_MODEL=meta-llama/llama-3.1-8b-instruct
-MODAL_EVAL_ENDPOINT=https://your-modal-app-url/generate
-DATABASE_URL=your_postgres_connection_url
-SUPABASE_URL=https://your-project.supabase.co
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
-SUPABASE_DATASETS_BUCKET=datasets
-SUPABASE_EVALUATIONS_BUCKET=evaluations
-SUPABASE_RUN_BUNDLES_BUCKET=run-bundles
-DALTP_CORS_ORIGINS=https://your-frontend-domain.com
-AZURE_STORAGE_CONNECTION_STRING=your_connection_string_here
-AZURE_STORAGE_CONTAINER_NAME=model-adapters
-AZURE_STORAGE_ACCOUNT_NAME=your_storage_account_name
-AZURE_STORAGE_ACCOUNT_KEY=your_storage_account_key
-```
-
-For fine-tuned evaluation:
-
-- the selected Model Registry artifact must have a stored adapter archive in Azure Blob-backed model storage
-- DALTP sends prompts plus a temporary signed adapter URL to Modal
-- Modal downloads the adapter archive, attaches it to the base model, and returns predictions
-
-### Modal Evaluation Service
-
-The repo now includes a Modal worker at:
-
-- `backend/evaluation/modal_service.py`
-
-This service exposes:
-
-- `POST /generate`
-
-Expected high-level request shape:
-
-```json
-{
-  "mode": "fine_tuned",
-  "base_model": "meta-llama/Meta-Llama-3.1-8B-Instruct",
-  "adapter": {
-    "url": "https://your-signed-azure-blob-url",
-    "cache_key": "models/user-id/model-id/model_artifact.zip"
-  },
-  "generation": {
-    "max_new_tokens": 256,
-    "temperature": 0.0
-  },
-  "samples": [
-    {
-      "id": "sample_1",
-      "prompt": "..."
-    }
-  ]
-}
-```
-
-Expected response shape:
-
-```json
-{
-  "predictions": [
-    {
-      "id": "sample_1",
-      "prediction": "..."
-    }
-  ]
-}
-```
-
-To deploy the Modal service, use Modal from the repo root:
+Deploy the BERTScore worker and create a proxy auth token in Modal's settings:
 
 ```bash
-modal deploy backend/evaluation/modal_service.py
+modal deploy backend/evaluation/modal_bertscore.py
 ```
 
-Before deploying, make sure the Modal environment can access:
+Then set `DALTP_BERTSCORE_MODAL_URL`, `DALTP_MODAL_PROXY_TOKEN_ID` and `DALTP_MODAL_PROXY_TOKEN_SECRET`.
 
-- a Modal secret named `daltp-llama`
-- inside that secret, a Hugging Face token exposed as `HF_TOKEN` for gated/private base models
+### Hosting
+
+- **API:** `render.yaml` is a Render Blueprint (free plan). It asks for the database, Supabase, Modal and CORS settings. Do not add `OPENROUTER_API_KEY` to a public deployment.
+- **Frontend:** deploy `frontend/` on Vercel with `VITE_API_BASE_URL` set to the API's address, and put the frontend's address in the API's `DALTP_CORS_ORIGINS`. `frontend/vercel.json` adds a strict content security policy.
+
+### Modal GPU worker (optional)
+
+`backend/evaluation/modal_service.py` exposes `POST /generate` for fine-tuned answers on a private install. Deploy it with `modal deploy backend/evaluation/modal_service.py`, with a Modal secret named `daltp-llama` holding `HF_TOKEN`. Adapters are read from Azure Blob model storage (`AZURE_STORAGE_*` settings).
 
 Main API responsibilities:
 

@@ -12,19 +12,28 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import zipfile
-from datetime import datetime, timezone
+from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+# Marks this process (and the child processes it starts) as the API server, so
+# the visitor-key rules in backend/credentials.py apply. Set before the other
+# DALTP modules are imported.
+os.environ["DALTP_API_SERVER"] = "1"
+
+from backend import credentials
 from backend.api import bundle_storage, db_store, dataset_storage, evaluation_storage, model_storage
 from backend.dataset.dataset_construction import Instruction_set, QApair, raw_data
 from backend.dataset.ingestion import data_ingestion
-from backend.evaluation import generate_test_benchmark
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from backend.dataset.ingestion import embed_db, embeddings as embeddings_module
+from backend.evaluation import colab_kit, generate_predictions, generate_test_benchmark
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 
@@ -38,6 +47,44 @@ DEFAULT_GENERATION_API_BASE = QApair.default_generation_api_base()
 DEFAULT_GENERATION_MODEL = QApair.default_generation_model()
 DEFAULT_EVALUATION_OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL") or "meta-llama/llama-3.1-8b-instruct"
 UPLOADED_DATASET_EXTENSIONS = {".json", ".jsonl", ".csv", ".txt"}
+
+
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+def env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name) or default)
+    except ValueError:
+        return default
+
+
+# Limits for a public deployment. Each can be raised with its environment variable.
+MAX_REQUEST_MB = env_int("DALTP_MAX_REQUEST_MB", 20)
+MAX_FILES_PER_UPLOAD = env_int("DALTP_MAX_FILES_PER_UPLOAD", 20)
+MAX_DATASETS_PER_USER = env_int("DALTP_MAX_DATASETS_PER_USER", 25)
+MAX_EVAL_RUNS_PER_USER = env_int("DALTP_MAX_EVAL_RUNS_PER_USER", 40)
+MAX_BUNDLES_PER_USER = env_int("DALTP_MAX_BUNDLES_PER_USER", 20)
+MAX_BENCHMARK_SAMPLES = env_int("DALTP_MAX_BENCHMARK_SAMPLES", 200)
+MAX_PREDICTION_FILE_MB = env_int("DALTP_MAX_PREDICTION_FILE_MB", 5)
+MAX_PREDICTION_CHARS = 20_000
+MAX_CONCURRENT_JOBS = env_int("DALTP_MAX_CONCURRENT_JOBS", 2)
+SESSION_IDLE_DAYS = env_int("DALTP_SESSION_IDLE_DAYS", 30)
+JOB_SLOTS = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_JOBS))
+MODEL_NAME_PATTERN = r"^[A-Za-z0-9._:/@+-]{2,120}$"
+
+# BERTScore on the Modal worker is paid from the workspace's monthly Modal credit.
+BERTSCORE_METER = "modal_bertscore"
+BERTSCORE_MONTHLY_CAP_USD = env_float("DALTP_BERTSCORE_MONTHLY_CAP_USD", 0.80)
+# Modal CPU pricing for 2 cores and 3 GiB, plus about 30% headroom.
+MODAL_USD_PER_SECOND = env_float("DALTP_MODAL_USD_PER_SECOND", 0.000043)
+BERTSCORE_FIXED_SECONDS = env_float("DALTP_BERTSCORE_FIXED_SECONDS", 90)
+BERTSCORE_SECONDS_PER_PAIR = env_float("DALTP_BERTSCORE_SECONDS_PER_PAIR", 1.0)
+MODAL_IDLE_SECONDS = 2.0
 
 class RegisterPayload(BaseModel):
     name: str = Field(min_length=2, max_length=80)
@@ -62,44 +109,45 @@ class DatasetUploadFile(BaseModel):
 class DatasetUploadPayload(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     kind: str = Field(pattern="^(qa|instruction|benchmark|corpus)$")
-    files: list[DatasetUploadFile] = Field(min_length=1)
+    files: list[DatasetUploadFile] = Field(min_length=1, max_length=MAX_FILES_PER_UPLOAD)
 
 
 class DatasetGeneratePayload(BaseModel):
     name: str = Field(min_length=2, max_length=120)
     kind: str = Field(pattern="^(qa|instruction|benchmark|corpus)$")
-    files: list[DatasetUploadFile] = Field(default_factory=list)
+    files: list[DatasetUploadFile] = Field(default_factory=list, max_length=MAX_FILES_PER_UPLOAD)
     corpusDatasetId: str | None = None
-    chunkSize: int = 1000
-    chunkOverlap: int = 150
-    qaNumPairs: int = 4
-    qaChunkSize: int = 2500
-    qaChunkOverlap: int = 150
-    qaMaxContextsPerDocument: int | None = 2
-    instructionContextSize: int = 2500
-    instructionContextOverlap: int = 150
-    instructionMaxContextsPerDocument: int | None = 2
-    taskTypes: list[str] | None = None
-    modelName: str = DEFAULT_GENERATION_MODEL
+    chunkSize: int = Field(default=1000, ge=200, le=20000)
+    chunkOverlap: int = Field(default=150, ge=0, le=5000)
+    qaNumPairs: int = Field(default=4, ge=1, le=50)
+    qaChunkSize: int = Field(default=2500, ge=200, le=20000)
+    qaChunkOverlap: int = Field(default=150, ge=0, le=5000)
+    qaMaxContextsPerDocument: int | None = Field(default=2, ge=1, le=50)
+    instructionContextSize: int = Field(default=2500, ge=200, le=20000)
+    instructionContextOverlap: int = Field(default=150, ge=0, le=5000)
+    instructionMaxContextsPerDocument: int | None = Field(default=2, ge=1, le=50)
+    taskTypes: list[str] | None = Field(default=None, max_length=10)
+    modelName: str = Field(default=DEFAULT_GENERATION_MODEL, pattern=MODEL_NAME_PATTERN)
+    # Ignored by the server (it always calls OpenRouter); kept so older clients still work.
     apiBase: str = DEFAULT_GENERATION_API_BASE
     ingestToPgvector: bool = False
-    collectionName: str | None = None
+    collectionName: str | None = Field(default=None, max_length=120)
 
 
 class DatasetVectorIngestPayload(BaseModel):
     collectionName: str = Field(min_length=2, max_length=120)
-    chunkSize: int = 1000
-    chunkOverlap: int = 150
+    chunkSize: int = Field(default=1000, ge=200, le=20000)
+    chunkOverlap: int = Field(default=150, ge=0, le=5000)
 
 
 class BenchmarkGenerationPayload(BaseModel):
     name: str = Field(min_length=2, max_length=120)
-    qaGenerationModel: str = DEFAULT_GENERATION_MODEL
+    qaGenerationModel: str = Field(default=DEFAULT_GENERATION_MODEL, pattern=MODEL_NAME_PATTERN)
     qaApiBase: str = DEFAULT_GENERATION_API_BASE
-    numPairs: int = 10
-    chunkSize: int = 5000
-    chunkOverlap: int = 200
-    maxContextsPerDocument: int | None = None
+    numPairs: int = Field(default=10, ge=1, le=50)
+    chunkSize: int = Field(default=5000, ge=200, le=20000)
+    chunkOverlap: int = Field(default=200, ge=0, le=5000)
+    maxContextsPerDocument: int | None = Field(default=None, ge=1, le=50)
 
 
 class ManualConfigPayload(BaseModel):
@@ -132,7 +180,7 @@ class ModelImportPayload(BaseModel):
     baseModel: str = Field(min_length=2, max_length=200)
     peftMethod: str = Field(pattern="^(qlora|lora)$")
     loraRank: int | None = None
-    files: list[DatasetUploadFile] = Field(min_length=1)
+    files: list[DatasetUploadFile] = Field(min_length=1, max_length=MAX_FILES_PER_UPLOAD)
 
 
 class EvaluationJobPayload(BaseModel):
@@ -145,14 +193,30 @@ class EvaluationJobPayload(BaseModel):
     runRag: bool = True
     runFineTuned: bool = True
     runFineTunedRag: bool = True
-    topK: int = 3
-    maxNewTokens: int = 256
-    temperature: float = 0.0
-    qaGenerationModel: str = DEFAULT_GENERATION_MODEL
+    # Where fine-tuned answers come from: "colab" (the visitor generates them
+    # with the Colab kit and uploads them here) or "modal" (DALTP's own GPU
+    # worker, only when MODAL_EVAL_ENDPOINT is configured).
+    fineTunedSource: str = Field(default="colab", pattern="^(colab|modal)$")
+    fineTunedPredictions: DatasetUploadFile | None = None
+    fineTunedRagPredictions: DatasetUploadFile | None = None
+    topK: int = Field(default=3, ge=1, le=10)
+    maxNewTokens: int = Field(default=256, ge=16, le=1024)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    qaGenerationModel: str = Field(default=DEFAULT_GENERATION_MODEL, pattern=MODEL_NAME_PATTERN)
     qaApiBase: str = DEFAULT_GENERATION_API_BASE
-    numPairs: int = 10
-    chunkSize: int = 5000
-    chunkOverlap: int = 200
+    numPairs: int = Field(default=10, ge=1, le=50)
+    chunkSize: int = Field(default=5000, ge=200, le=20000)
+    chunkOverlap: int = Field(default=200, ge=0, le=5000)
+
+
+class ColabKitPayload(BaseModel):
+    benchmarkDatasetId: str = Field(min_length=1)
+    corpusDatasetId: str | None = None
+    modes: list[str] = Field(min_length=1, max_length=2)
+    topK: int = Field(default=3, ge=1, le=10)
+    maxNewTokens: int = Field(default=256, ge=16, le=1024)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    baseModel: str = Field(default="meta-llama/Meta-Llama-3.1-8B-Instruct", pattern=MODEL_NAME_PATTERN)
 
 
 def cors_allowed_origins() -> list[str]:
@@ -161,7 +225,7 @@ def cors_allowed_origins() -> list[str]:
     return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
-app = FastAPI(title="DALTP API", version="0.2.0")
+app = FastAPI(title="DALTP API", version="0.3.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=cors_allowed_origins(),
@@ -171,12 +235,191 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def limit_request_size(request: Request, call_next):
+    # Uploads arrive as base64 JSON, so cap the body before FastAPI reads it.
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > MAX_REQUEST_MB * 1024 * 1024:
+        return JSONResponse(
+            status_code=413,
+            content={"detail": f"That upload is too large. The limit is {MAX_REQUEST_MB} MB per request."},
+        )
+    return await call_next(request)
+
+
+class SlidingWindowLimiter:
+    """Small in-memory rate limiter (per process) for sign-up and sign-in."""
+
+    def __init__(self, limit: int, window_seconds: int) -> None:
+        self.limit = limit
+        self.window = window_seconds
+        self.hits: dict[str, deque[float]] = defaultdict(deque)
+        self.lock = threading.Lock()
+
+    def allow(self, key: str) -> bool:
+        now = time.monotonic()
+        with self.lock:
+            bucket = self.hits[key]
+            while bucket and now - bucket[0] > self.window:
+                bucket.popleft()
+            if len(bucket) >= self.limit:
+                return False
+            bucket.append(now)
+            if len(self.hits) > 10_000:
+                for stale_key in [k for k, v in self.hits.items() if not v]:
+                    self.hits.pop(stale_key, None)
+            return True
+
+
+REGISTER_LIMITER = SlidingWindowLimiter(limit=env_int("DALTP_REGISTER_LIMIT", 5), window_seconds=3600)
+LOGIN_IP_LIMITER = SlidingWindowLimiter(limit=env_int("DALTP_LOGIN_IP_LIMIT", 30), window_seconds=900)
+LOGIN_EMAIL_LIMITER = SlidingWindowLimiter(limit=env_int("DALTP_LOGIN_EMAIL_LIMIT", 10), window_seconds=900)
+
+
+def client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for") or ""
+    first = forwarded.split(",")[0].strip()
+    return first or (request.client.host if request.client else "unknown")
+
+
+def request_openrouter_key(x_openrouter_key: str | None = Header(default=None, alias=credentials.HEADER_NAME)) -> str | None:
+    """The visitor's OpenRouter key from the X-OpenRouter-Key header, if sent.
+
+    The key is only passed along in memory for this request (and the job it
+    starts); it is never stored.
+    """
+    if x_openrouter_key is None or not x_openrouter_key.strip():
+        return None
+    key = credentials.normalize_key(x_openrouter_key)
+    if not key:
+        raise HTTPException(status_code=400, detail="That doesn't look like an OpenRouter key. OpenRouter keys start with sk-or-.")
+    return key
+
+
+def require_ai_key(api_key: str | None) -> None:
+    if api_key:
+        return
+    with credentials.use_openrouter_key(None):
+        if credentials.openrouter_key():
+            return
+    raise HTTPException(status_code=400, detail=str(credentials.MissingOpenRouterKey()))
+
+
+def current_period() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def bertscore_backend_setting() -> str:
+    backend = (os.getenv("DALTP_BERTSCORE_BACKEND") or "local").strip().lower()
+    return backend if backend in {"local", "modal", "off"} else "local"
+
+
+def bertscore_worker_configured() -> bool:
+    return bool(
+        os.getenv("DALTP_BERTSCORE_MODAL_URL")
+        and os.getenv("DALTP_MODAL_PROXY_TOKEN_ID")
+        and os.getenv("DALTP_MODAL_PROXY_TOKEN_SECRET")
+    )
+
+
+def estimate_bertscore_usd(pair_count: int) -> float:
+    return (BERTSCORE_FIXED_SECONDS + BERTSCORE_SECONDS_PER_PAIR * pair_count) * MODAL_USD_PER_SECOND
+
+
+def plan_bertscore(pair_count: int) -> tuple[str, float]:
+    """Pick the BERTScore backend for one scoring run and reserve its budget.
+
+    Returns (backend, reserved_usd). When the monthly Modal budget can't take
+    this run, or the budget can't be checked, BERTScore is paused for the run
+    (fail closed) and the other metrics are still scored.
+    """
+    backend = bertscore_backend_setting()
+    if backend != "modal":
+        return backend, 0.0
+    if not bertscore_worker_configured():
+        return "off", 0.0
+    estimate = estimate_bertscore_usd(pair_count)
+    try:
+        reserved = db_store.reserve_usage(current_period(), BERTSCORE_METER, estimate, BERTSCORE_MONTHLY_CAP_USD)
+    except Exception:
+        return "paused", 0.0
+    return ("modal", estimate) if reserved else ("paused", 0.0)
+
+
+def settle_bertscore(reserved_usd: float, usage: dict[str, Any] | None) -> None:
+    """Swap the reservation for the measured cost once scoring is done."""
+    if reserved_usd <= 0 or not isinstance(usage, dict) or not usage.get("calls"):
+        return  # nothing measured: keep the reservation (errs on the safe side)
+    wall_seconds = float(usage.get("wall_seconds") or 0.0)
+    actual = (wall_seconds + MODAL_IDLE_SECONDS * int(usage["calls"])) * MODAL_USD_PER_SECOND
+    if wall_seconds <= 0:
+        return
+    try:
+        db_store.adjust_usage(current_period(), BERTSCORE_METER, actual - reserved_usd)
+    except Exception:
+        pass
+
+
+def bertscore_status_payload() -> dict[str, Any]:
+    backend = bertscore_backend_setting()
+    payload: dict[str, Any] = {"backend": backend, "status": "available"}
+    if backend == "off":
+        payload["status"] = "off"
+    elif backend == "modal":
+        if not bertscore_worker_configured():
+            payload["status"] = "off"
+        else:
+            try:
+                spent = db_store.get_usage(current_period(), BERTSCORE_METER)
+                payload["status"] = "available" if spent + estimate_bertscore_usd(20) <= BERTSCORE_MONTHLY_CAP_USD else "paused"
+            except Exception:
+                payload["status"] = "paused"
+    return payload
+
+
+def scoped_collection_key(user: dict[str, Any], name: str) -> str:
+    """The pgvector collection a user's corpus is stored under.
+
+    Prefixed with a hash of the account id, so one account can never read or
+    overwrite another account's vectors, whatever name it picks.
+    """
+    return f"{collection_prefix(user)}{slugify(name)}"[:160]
+
+
+def collection_prefix(user: dict[str, Any]) -> str:
+    owner = hashlib.sha256(str(user["id"]).encode("utf-8")).hexdigest()[:12]
+    return f"u{owner}--"
+
+
+def dataset_collection_key(dataset: dict[str, Any] | None) -> str | None:
+    vector_store = (dataset or {}).get("vectorStore") or {}
+    # Older datasets (before per-account keys) only recorded collectionName.
+    return vector_store.get("collectionKey") or vector_store.get("collectionName")
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def openrouter_problem(message: str) -> str | None:
+    """A plain explanation for OpenRouter auth and credit errors, if it is one."""
+    lowered = message.lower()
+    if "add your openrouter key" in lowered:
+        return str(credentials.MissingOpenRouterKey())
+    if "402" in lowered or "insufficient credits" in lowered or "more credits" in lowered:
+        return "Your OpenRouter key is out of credit. Add credit at openrouter.ai, or use a different key, then try again."
+    if "401" in lowered or "403" in lowered or "invalid api key" in lowered or "no auth credentials" in lowered or "user not found" in lowered:
+        return "OpenRouter refused your key. Check it under Settings, OpenRouter key, then try again."
+    if "429" in lowered or "rate limit" in lowered:
+        return "OpenRouter is rate-limiting your key right now. Wait a little and try again, or use a smaller dataset."
+    return None
+
+
 def clarify_generation_error(exc: Exception, api_base: str, kind: str) -> str:
-    message = str(exc)
+    message = credentials.redact(str(exc))
+    problem = openrouter_problem(message)
+    if problem:
+        return problem
     if "404" in message and "Not Found" in message:
         return f"{kind.upper()} generation could not reach the AI generation service. Please try again in a few minutes."
     if "Connection error" in message or "actively refused it" in message or "ConnectError" in message:
@@ -392,22 +635,29 @@ def ingest_dataset_source_to_vector_store(
     if not source_root.exists():
         raise HTTPException(status_code=400, detail="Source documents are missing for this dataset.")
 
+    collection_key = scoped_collection_key(user, collection_name)
     try:
         ingest_summary = data_ingestion.ingest_documents(
             input_path=str(source_root),
-            collection_name=collection_name,
+            collection_name=collection_key,
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
         )
     except Exception as exc:
+        message = credentials.redact(str(exc))
+        problem = openrouter_problem(message)
+        if problem is None and "chunks, more than the limit" in message:
+            problem = message
         raise HTTPException(
             status_code=400,
-            detail="DALTP could not prepare this corpus dataset for RAG search. Please make sure it contains readable text and try again.",
+            detail=problem
+            or "DALTP could not prepare this corpus dataset for RAG search. Please make sure it contains readable text and try again.",
         ) from exc
 
     return {
         "ingested": True,
         "collectionName": collection_name,
+        "collectionKey": collection_key,
         "chunkSize": chunk_size,
         "chunkOverlap": chunk_overlap,
         "documentsProcessed": ingest_summary.get("documents_processed", 0),
@@ -425,6 +675,12 @@ def delete_uploaded_dataset(dataset_id: str, user: dict[str, Any]) -> None:
         raise HTTPException(status_code=404, detail="Uploaded dataset not found for this account.")
 
     dataset_storage.delete_dataset_artifact(dataset)
+    collection_key = ((dataset.get("vectorStore") or {}).get("collectionKey")) or ""
+    if collection_key.startswith(collection_prefix(user)):
+        try:
+            embed_db.delete_collection(collection_key)
+        except Exception:
+            pass  # the dataset is still removed; stray vectors are harmless to other accounts
     db_store.delete_dataset(dataset_id, user["id"])
 
 
@@ -710,7 +966,8 @@ def sanitize_job_log_for_display(text: str) -> str:
     # signed URL query strings, or token-shaped secrets.
     sanitized = re.sub(r"[A-Za-z]:\\[^\s\"']+", "[local path]", sanitized)
     sanitized = re.sub(r"(?<!:)//[^\s\"']+", "//[redacted]", sanitized)
-    sanitized = re.sub(r"\b(?:hf|sk|rk)_[A-Za-z0-9]{12,}\b", "[redacted token]", sanitized)
+    sanitized = credentials.redact(sanitized)
+    sanitized = re.sub(r"\b(?:hf|sk|rk)[_-][A-Za-z0-9_-]{12,}", "[redacted token]", sanitized)
     sanitized = re.sub(r"Bearer\s+[A-Za-z0-9._-]+", "Bearer [redacted]", sanitized, flags=re.IGNORECASE)
     sanitized = re.sub(r"(https?://[^\s\"'?]+)\?[^\s\"']+", r"\1?[redacted]", sanitized)
 
@@ -764,7 +1021,9 @@ def job_id_from_ref(job_ref: dict[str, str] | str) -> str:
 
 
 def append_job_log(job_ref: dict[str, str], text: str) -> None:
-    db_store.append_job_log(job_ref["id"], job_ref["ownerId"], text, now_iso())
+    # Redact before writing: tracebacks and provider errors must never put a
+    # visitor's key into the database.
+    db_store.append_job_log(job_ref["id"], job_ref["ownerId"], credentials.redact(text), now_iso())
 
 
 def read_job_log(job_ref: dict[str, str], max_lines: int = 120) -> str:
@@ -779,13 +1038,24 @@ def update_job_manifest(job_ref: dict[str, str], **changes: Any) -> dict[str, An
     manifest = db_store.get_job(job_ref["id"], job_ref["ownerId"])
     if not manifest:
         raise RuntimeError(f"Job {job_ref['id']} no longer exists.")
+    if isinstance(changes.get("error"), str):
+        changes["error"] = credentials.redact(changes["error"])
     manifest.update(changes)
     manifest["updatedAt"] = now_iso()
     db_store.upsert_job(manifest)
     return manifest
 
 
+def ensure_no_unfinished_job(user: dict[str, Any]) -> None:
+    if db_store.count_unfinished_jobs(user["id"]) > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="You already have a job queued or running. Wait for it to finish, then start the next one.",
+        )
+
+
 def create_job(user: dict[str, Any], job_type: str, title: str, metadata: dict[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, str]]:
+    ensure_no_unfinished_job(user)
     job_id = f"{job_type}-{datetime.now().strftime('%Y%m%d%H%M%S')}-{secrets.token_hex(4)}"
     manifest = {
         "id": job_id,
@@ -820,12 +1090,26 @@ def delete_job_record(job_id: str, user: dict[str, Any]) -> None:
     db_store.delete_job(job_id, user["id"])
 
 
-def start_background_job(job_ref: dict[str, str], runner) -> None:
-    thread = threading.Thread(target=runner, args=(job_ref,), daemon=True)
+def start_background_job(job_ref: dict[str, str], runner, api_key: str | None = None) -> None:
+    """Run a job in a background thread.
+
+    The visitor's key (if any) is set in that thread's context only. At most
+    MAX_CONCURRENT_JOBS jobs run at once (the free host has 512 MB); the rest
+    wait as "queued".
+    """
+
+    def run() -> None:
+        with credentials.use_openrouter_key(api_key):
+            with JOB_SLOTS:
+                runner(job_ref)
+
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
 
 
 def run_logged_command(command: list[str], *, cwd: Path, path: dict[str, str], step_label: str) -> None:
+    # The key goes to the child through its environment (never argv), and only
+    # when this job has one.
     process = subprocess.Popen(
         command,
         cwd=str(cwd),
@@ -834,6 +1118,7 @@ def run_logged_command(command: list[str], *, cwd: Path, path: dict[str, str], s
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=credentials.child_env(),
     )
     if process.stdout is not None:
         for line in process.stdout:
@@ -843,6 +1128,7 @@ def run_logged_command(command: list[str], *, cwd: Path, path: dict[str, str], s
                 "Scoring ",
                 "Running BERTScore",
                 "Finished BERTScore",
+                "BERTScore ",
                 "Wrote ",
             )
             if cleaned_line.startswith(progress_prefixes) or "Error" in cleaned_line:
@@ -862,7 +1148,8 @@ def sanitize_user_visible_error(text: str) -> str:
     sanitized = re.sub(r"/(?:[^/\s]+/)+[^/\s]+", "[local path]", sanitized)
 
     # Avoid accidentally surfacing token-looking strings.
-    sanitized = re.sub(r"\b(?:hf|sk|rk)_[A-Za-z0-9]{12,}\b", "[redacted token]", sanitized)
+    sanitized = credentials.redact(sanitized)
+    sanitized = re.sub(r"\b(?:hf|sk|rk)[_-][A-Za-z0-9_-]{12,}", "[redacted token]", sanitized)
     sanitized = re.sub(r"Bearer\s+[A-Za-z0-9._-]+", "Bearer [redacted]", sanitized, flags=re.IGNORECASE)
 
     return " ".join(sanitized.split())
@@ -885,17 +1172,14 @@ def summarize_evaluation_failure(exc: Exception, job_path: dict[str, str]) -> st
             "Please try again. If it happens again, re-import the model artifact before running evaluation."
         )
 
-    if "openrouter" in combined and ("401" in combined or "403" in combined or "api key" in combined or "authentication" in combined):
-        return (
-            "DALTP could not access the base model prediction service. "
-            "Please ask the workspace owner to check the model access settings, then try again."
-        )
+    provider_markers = ("openrouter", "error code:", "authenticationerror", "ratelimiterror", "permissiondeniederror", "apistatuserror")
+    if any(marker in combined for marker in provider_markers):
+        problem = openrouter_problem(combined)
+        if problem:
+            return problem
 
-    if "openrouter" in combined and ("429" in combined or "rate limit" in combined):
-        return (
-            "The base model prediction service is temporarily rate-limiting requests. "
-            "Please wait a little and try again, or run fewer model types at once."
-        )
+    if "colab predictions" in combined:
+        return sanitize_user_visible_error(raw_message)
 
     if "gated repo" in combined or ("401" in combined and "huggingface" in combined) or "repositorynotfounderror" in combined:
         return (
@@ -1020,6 +1304,15 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict[s
     session = db_store.get_session(token)
     if not session:
         raise HTTPException(status_code=401, detail="Session is invalid or expired.")
+    try:
+        last_seen = datetime.fromisoformat(str(session.get("lastSeenAt")))
+        if last_seen.tzinfo is None:
+            last_seen = last_seen.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - last_seen > timedelta(days=SESSION_IDLE_DAYS):
+            db_store.delete_session(token)
+            raise HTTPException(status_code=401, detail="Session is invalid or expired.")
+    except (TypeError, ValueError):
+        pass
 
     user = db_store.get_user_by_id(session["userId"])
     if not user:
@@ -1143,6 +1436,24 @@ def bundle_by_id(bundle_id: str, user_id: str) -> tuple[dict[str, Any], Path]:
     return bundle, bundle_dir
 
 
+def features_payload() -> dict[str, Any]:
+    with credentials.use_openrouter_key(None):
+        server_key = bool(credentials.openrouter_key())
+    return {
+        "serverOpenRouterKey": server_key,
+        "evaluationModel": default_evaluation_openrouter_model(),
+        "embeddingModel": embeddings_module.openrouter_embedding_model(),
+        "fineTunedSources": ["colab", "modal"] if modal_evaluation_endpoint() else ["colab"],
+        "modelImport": model_storage.is_azure_model_storage_enabled(),
+        "bertscore": bertscore_status_payload(),
+        "limits": {
+            "maxBenchmarkSamples": MAX_BENCHMARK_SAMPLES,
+            "maxRequestMb": MAX_REQUEST_MB,
+            "maxDatasets": MAX_DATASETS_PER_USER,
+        },
+    }
+
+
 def options_payload() -> dict[str, Any]:
     return {
         "models": [
@@ -1244,11 +1555,28 @@ def build_dashboard_payload(user: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def ensure_dataset_quota(user: dict[str, Any]) -> None:
+    if len(list_uploaded_datasets(user["id"])) >= MAX_DATASETS_PER_USER:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This account has reached its limit of {MAX_DATASETS_PER_USER} datasets. Delete one you no longer need, then try again.",
+        )
+
+
+def ensure_eval_run_quota(user: dict[str, Any]) -> None:
+    if len(list_runs_for_user(user["id"])) >= MAX_EVAL_RUNS_PER_USER:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This account has reached its limit of {MAX_EVAL_RUNS_PER_USER} evaluation reports. Remove one you no longer need, then try again.",
+        )
+
+
 def create_uploaded_dataset(payload: DatasetUploadPayload, user: dict[str, Any]) -> dict[str, Any]:
     dataset_storage.require_supabase_dataset_storage()
     dataset_name = payload.name.strip()
     if dataset_name_exists(user, dataset_name):
         raise HTTPException(status_code=400, detail=f"A dataset named '{dataset_name}' already exists in this account.")
+    ensure_dataset_quota(user)
     validate_uploaded_dataset_files(payload.files)
 
     dataset_id = f"user-{slugify(dataset_name)}-{datetime.now().strftime('%Y%m%d%H%M%S')}"
@@ -1446,7 +1774,7 @@ def create_generated_dataset(payload: DatasetGeneratePayload, user: dict[str, An
             ) from exc
         generator_settings = {
             "modelName": payload.modelName,
-            "apiBase": payload.apiBase,
+            "apiBase": QApair.allowed_generation_api_base(payload.apiBase),
             "numPairs": payload.qaNumPairs,
             "chunkSize": payload.qaChunkSize,
             "chunkOverlap": payload.qaChunkOverlap,
@@ -1474,7 +1802,7 @@ def create_generated_dataset(payload: DatasetGeneratePayload, user: dict[str, An
         held_out_qa_path.unlink(missing_ok=True)
         generator_settings = {
             "modelName": payload.modelName,
-            "apiBase": payload.apiBase,
+            "apiBase": QApair.allowed_generation_api_base(payload.apiBase),
             "numPairs": payload.qaNumPairs,
             "chunkSize": payload.qaChunkSize,
             "chunkOverlap": payload.qaChunkOverlap,
@@ -1499,7 +1827,7 @@ def create_generated_dataset(payload: DatasetGeneratePayload, user: dict[str, An
             ) from exc
         generator_settings = {
             "modelName": payload.modelName,
-            "apiBase": payload.apiBase,
+            "apiBase": QApair.allowed_generation_api_base(payload.apiBase),
             "contextSize": payload.instructionContextSize,
             "contextOverlap": payload.instructionContextOverlap,
             "maxContextsPerDocument": payload.instructionMaxContextsPerDocument,
@@ -1632,7 +1960,7 @@ def create_benchmark_dataset_from_corpus(
             "sourceDatasetName": corpus_dataset["name"],
             "settings": {
                 "modelName": payload.qaGenerationModel,
-                "apiBase": payload.qaApiBase,
+                "apiBase": QApair.allowed_generation_api_base(payload.qaApiBase),
                 "numPairs": payload.numPairs,
                 "chunkSize": payload.chunkSize,
                 "chunkOverlap": payload.chunkOverlap,
@@ -1688,13 +2016,23 @@ def ingest_dataset_to_vector_store(dataset_id: str, payload: DatasetVectorIngest
     if dataset["kind"] != "corpus":
         raise HTTPException(status_code=400, detail="Only corpus datasets can be prepared for RAG search.")
 
+    collection_key = scoped_collection_key(user, payload.collectionName.strip())
     with tempfile.TemporaryDirectory(prefix="daltp_pgvector_") as temp_dir:
         corpus_path = Path(temp_dir) / "corpus.jsonl"
         dataset_storage.copy_dataset_artifact_to_path(dataset, corpus_path)
-        ingest_summary = data_ingestion.ingest_jsonl_dataset(
-            input_path=str(corpus_path),
-            collection_name=payload.collectionName.strip(),
-        )
+        try:
+            ingest_summary = data_ingestion.ingest_jsonl_dataset(
+                input_path=str(corpus_path),
+                collection_name=collection_key,
+            )
+        except Exception as exc:
+            message = credentials.redact(str(exc))
+            problem = openrouter_problem(message)
+            if problem is None and "chunks, more than the limit" in message:
+                problem = message
+            if problem:
+                raise RuntimeError(problem) from exc
+            raise
 
     manifest = {
         "id": dataset["id"],
@@ -1710,6 +2048,7 @@ def ingest_dataset_to_vector_store(dataset_id: str, payload: DatasetVectorIngest
         "vectorStore": {
             "ingested": True,
             "collectionName": payload.collectionName.strip(),
+            "collectionKey": collection_key,
             "chunkSize": payload.chunkSize,
             "chunkOverlap": payload.chunkOverlap,
             "documentsProcessed": ingest_summary.get("documents_processed", 0),
@@ -1854,6 +2193,11 @@ def create_bundle_manifest(payload: RunBundlePayload, user: dict[str, Any]) -> d
     run_name = payload.runName.strip()
     if bundle_run_name_exists(user["id"], run_name):
         raise HTTPException(status_code=400, detail=f"A prepared run named '{run_name}' already exists in this account.")
+    if len(list_bundles(user["id"])) >= MAX_BUNDLES_PER_USER:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This account has reached its limit of {MAX_BUNDLES_PER_USER} prepared runs. Remove one you no longer need, then try again.",
+        )
 
     owner_dir = Path(tempfile.mkdtemp(prefix=f"daltp_bundles_{user['id']}_"))
 
@@ -1944,7 +2288,13 @@ def create_bundle_manifest(payload: RunBundlePayload, user: dict[str, Any]) -> d
     }
 
 
-def start_dataset_generation_job(payload: DatasetGeneratePayload, user: dict[str, Any]) -> dict[str, Any]:
+def start_dataset_generation_job(payload: DatasetGeneratePayload, user: dict[str, Any], api_key: str | None = None) -> dict[str, Any]:
+    dataset_name = payload.name.strip()
+    if dataset_name_exists(user, dataset_name):
+        raise HTTPException(status_code=400, detail=f"A dataset named '{dataset_name}' already exists in this account.")
+    ensure_dataset_quota(user)
+    if payload.kind != "corpus" or payload.ingestToPgvector:
+        require_ai_key(api_key)
     job, path = create_job(
         user,
         "dataset-generation",
@@ -1961,14 +2311,20 @@ def start_dataset_generation_job(payload: DatasetGeneratePayload, user: dict[str
             append_job_log(job_path, f"Completed dataset generation for {dataset['name']}.\n")
         except Exception as exc:
             append_job_log(job_path, traceback.format_exc() + "\n")
-            update_job_manifest(job_path, status="failed", error=summarize_evaluation_failure(exc, job_path))
+            detail = exc.detail if isinstance(exc, HTTPException) and isinstance(exc.detail, str) else None
+            update_job_manifest(job_path, status="failed", error=detail or summarize_evaluation_failure(exc, job_path))
 
-    start_background_job(path, runner)
+    start_background_job(path, runner, api_key)
     return job
 
 
-def start_vector_ingestion_job(dataset_id: str, payload: DatasetVectorIngestPayload, user: dict[str, Any]) -> dict[str, Any]:
+def start_vector_ingestion_job(
+    dataset_id: str, payload: DatasetVectorIngestPayload, user: dict[str, Any], api_key: str | None = None
+) -> dict[str, Any]:
     dataset = dataset_by_id(dataset_id, user)
+    if dataset["kind"] != "corpus":
+        raise HTTPException(status_code=400, detail="Only corpus datasets can be prepared for RAG search.")
+    require_ai_key(api_key)
     job, path = create_job(
         user,
         "vector-ingestion",
@@ -1985,13 +2341,90 @@ def start_vector_ingestion_job(dataset_id: str, payload: DatasetVectorIngestPayl
             append_job_log(job_path, f"Completed pgvector ingestion for {refreshed['name']}.\n")
         except Exception as exc:
             append_job_log(job_path, traceback.format_exc() + "\n")
-            update_job_manifest(job_path, status="failed", error=str(exc))
+            update_job_manifest(job_path, status="failed", error=sanitize_user_visible_error(str(exc)))
 
-    start_background_job(path, runner)
+    start_background_job(path, runner, api_key)
     return job
 
 
-def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) -> dict[str, Any]:
+FINE_TUNED_MODES = {"fine_tuned", "fine_tuned_rag"}
+MODE_LABELS = {"base": "Base", "rag": "RAG", "fine_tuned": "Fine-tuned", "fine_tuned_rag": "Fine-tuned + RAG"}
+
+
+def parse_uploaded_predictions(upload: DatasetUploadFile, label: str) -> dict[str, str]:
+    """Read a predictions JSONL made with the Colab kit: one {"id", "prediction"} per line."""
+    try:
+        raw = upload_bytes(upload)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"{label} answers: the file could not be read.") from exc
+    if len(raw) > MAX_PREDICTION_FILE_MB * 1024 * 1024:
+        raise HTTPException(status_code=400, detail=f"{label} answers: the file is larger than {MAX_PREDICTION_FILE_MB} MB.")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"{label} answers: the file is not UTF-8 text.") from exc
+
+    predictions: dict[str, str] = {}
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail=f"{label} answers: line {line_number} is not valid JSON.") from exc
+        if not isinstance(record, dict):
+            raise HTTPException(status_code=400, detail=f"{label} answers: line {line_number} should be a JSON object.")
+        sample_id = record.get("id")
+        prediction = record.get("prediction")
+        if not isinstance(sample_id, (str, int)) or isinstance(sample_id, bool) or str(sample_id).strip() == "":
+            raise HTTPException(status_code=400, detail=f"{label} answers: line {line_number} has no id.")
+        if not isinstance(prediction, str):
+            raise HTTPException(status_code=400, detail=f"{label} answers: line {line_number} has no prediction text.")
+        key = str(sample_id)
+        if key in predictions:
+            raise HTTPException(status_code=400, detail=f"{label} answers: id {key[:40]} appears more than once.")
+        predictions[key] = prediction[:MAX_PREDICTION_CHARS]
+        if len(predictions) > MAX_BENCHMARK_SAMPLES:
+            raise HTTPException(status_code=400, detail=f"{label} answers: more than {MAX_BENCHMARK_SAMPLES} answers.")
+    if not predictions:
+        raise HTTPException(status_code=400, detail=f"{label} answers: the file has no answers.")
+    return predictions
+
+
+def load_benchmark_samples(benchmark_path: Path) -> list[dict[str, Any]]:
+    samples = generate_predictions.build_benchmark_samples(str(benchmark_path))
+    if len(samples) > MAX_BENCHMARK_SAMPLES:
+        raise RuntimeError(
+            f"This benchmark has {len(samples)} questions, more than the limit of {MAX_BENCHMARK_SAMPLES}. "
+            "Use a smaller benchmark dataset."
+        )
+    return samples
+
+
+def write_uploaded_predictions(
+    samples: list[dict[str, Any]], predictions: dict[str, str], mode: str, output_path: Path
+) -> None:
+    missing = [sample["id"] for sample in samples if str(sample["id"]) not in predictions]
+    if missing:
+        raise RuntimeError(
+            f"The Colab predictions for {MODE_LABELS[mode]} are missing answers for {len(missing)} of {len(samples)} "
+            "benchmark questions. Make the Colab kit from this same benchmark dataset, then upload its answers."
+        )
+    with output_path.open("w", encoding="utf-8") as file_handle:
+        for sample in samples:
+            record = {
+                "id": sample["id"],
+                "question": sample["question"],
+                "prediction": predictions[str(sample["id"])],
+                "system_name": f"{mode}_model",
+                "mode": mode,
+                "source": "colab",
+            }
+            file_handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any], api_key: str | None = None) -> dict[str, Any]:
     run_name = payload.runName.strip()
     selected_modes = []
     if payload.runBase:
@@ -2008,10 +2441,18 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
     if not selected_modes:
         raise HTTPException(status_code=400, detail="Select at least one evaluation mode.")
 
+    fine_tuned_selected = [mode for mode in selected_modes if mode in FINE_TUNED_MODES]
+    use_modal_gpu = bool(fine_tuned_selected) and payload.fineTunedSource == "modal"
+
     corpus_dataset = dataset_by_id(payload.corpusDatasetId, user) if payload.corpusDatasetId else None
-    collection_name = corpus_dataset.get("vectorStore", {}).get("collectionName") if corpus_dataset else None
+    collection_name = dataset_collection_key(corpus_dataset)
     selected_model = None
-    if any(mode in {"fine_tuned", "fine_tuned_rag"} for mode in selected_modes):
+    if use_modal_gpu:
+        if not modal_evaluation_endpoint():
+            raise HTTPException(
+                status_code=400,
+                detail="This DALTP server doesn't run fine-tuned models itself. Choose Colab for the fine-tuned answers.",
+            )
         if not payload.modelId:
             raise HTTPException(status_code=400, detail="Choose a model artifact for fine-tuned evaluation.")
         selected_model = model_artifact_by_id(payload.modelId, user["id"])
@@ -2023,72 +2464,63 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
     elif payload.modelId:
         selected_model = model_artifact_by_id(payload.modelId, user["id"])
 
-    if any(mode in {"rag", "fine_tuned_rag"} for mode in selected_modes) and not collection_name:
+    uploaded_predictions: dict[str, dict[str, str]] = {}
+    if fine_tuned_selected and not use_modal_gpu:
+        uploads = {"fine_tuned": payload.fineTunedPredictions, "fine_tuned_rag": payload.fineTunedRagPredictions}
+        for mode in fine_tuned_selected:
+            if uploads[mode] is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Upload the {MODE_LABELS[mode]} answers file from the Colab kit, or leave {MODE_LABELS[mode]} out of this run.",
+                )
+            uploaded_predictions[mode] = parse_uploaded_predictions(uploads[mode], MODE_LABELS[mode])
+
+    if any(mode in {"rag", "fine_tuned_rag"} for mode in selected_modes if mode not in uploaded_predictions) and not collection_name:
         raise HTTPException(status_code=400, detail="RAG evaluation needs a corpus dataset that has been prepared for search. Please ingest the corpus dataset first, then try again.")
     if not payload.benchmarkDatasetId:
         raise HTTPException(status_code=400, detail="Choose a benchmark dataset.")
+    benchmark_dataset = dataset_by_id(payload.benchmarkDatasetId, user)
     if evaluation_run_name_exists(user["id"], run_name):
         raise HTTPException(status_code=400, detail=f"An evaluation run named '{run_name}' already exists.")
-    if any(mode in {"base", "rag"} for mode in selected_modes) and not openrouter_eval_api_key_configured():
-        raise HTTPException(
-            status_code=400,
-            detail="Base and RAG evaluation are not available yet because the base model prediction service is not connected. Please ask the workspace owner to finish setup.",
-        )
-    if any(mode in {"fine_tuned", "fine_tuned_rag"} for mode in selected_modes) and not modal_evaluation_endpoint():
-        raise HTTPException(
-            status_code=400,
-            detail="Fine-tuned evaluation is not available yet because the fine-tuned model service is not connected. Please ask the workspace owner to finish setup.",
-        )
+    ensure_eval_run_quota(user)
+    needs_key = any(mode in {"base", "rag"} for mode in selected_modes) or (use_modal_gpu and "fine_tuned_rag" in selected_modes)
+    if needs_key:
+        require_ai_key(api_key)
+
+    def fine_tuned_provider(mode: str) -> str | None:
+        if mode not in selected_modes:
+            return None
+        return "modal" if use_modal_gpu else "colab"
+
+    providers = {
+        "base": "openrouter" if "base" in selected_modes else None,
+        "rag": "openrouter" if "rag" in selected_modes else None,
+        "fineTuned": fine_tuned_provider("fine_tuned"),
+        "fineTunedRag": fine_tuned_provider("fine_tuned_rag"),
+    }
 
     run_id = f"{slugify(run_name)}-{datetime.now().strftime('%Y%m%d%H%M%S')}"
     run_dir = Path(tempfile.mkdtemp(prefix=f"daltp_eval_{user['id']}_")) / run_id
     created_at = now_iso()
     openrouter_eval_model = default_evaluation_openrouter_model()
-    job, path = create_job(
-        user,
-        "evaluation",
-        f"Evaluate {run_name}",
-        {
-            "runId": run_id,
-            "modes": selected_modes,
-            "benchmarkMode": "existing",
-            "selectedModes": selected_modes,
-            "completedModes": [],
-            "currentStep": "queued",
-            "totalModes": len(selected_modes),
-            "benchmarkDatasetId": payload.benchmarkDatasetId,
-            "corpusDatasetId": payload.corpusDatasetId,
-            "modelId": selected_model["id"] if selected_model else None,
-            "modelName": selected_model["name"] if selected_model else None,
-            "providers": {
-                "base": "openrouter" if payload.runBase else None,
-                "rag": "openrouter" if payload.runRag else None,
-                "fineTuned": "modal" if payload.runFineTuned else None,
-                "fineTunedRag": "modal" if payload.runFineTunedRag else None,
-            },
-        },
-    )
+    job_metadata = {
+        "runId": run_id,
+        "modes": selected_modes,
+        "benchmarkMode": "existing",
+        "selectedModes": selected_modes,
+        "completedModes": [],
+        "currentStep": "queued",
+        "totalModes": len(selected_modes),
+        "benchmarkDatasetId": payload.benchmarkDatasetId,
+        "corpusDatasetId": payload.corpusDatasetId,
+        "modelId": selected_model["id"] if selected_model else None,
+        "modelName": selected_model["name"] if selected_model else None,
+        "providers": providers,
+    }
+    job, path = create_job(user, "evaluation", f"Evaluate {run_name}", job_metadata)
 
     def runner(job_path: Path) -> None:
-        base_metadata = {
-            "runId": run_id,
-            "modes": selected_modes,
-            "benchmarkMode": "existing",
-            "selectedModes": selected_modes,
-            "completedModes": [],
-            "currentStep": "running",
-            "totalModes": len(selected_modes),
-            "benchmarkDatasetId": payload.benchmarkDatasetId,
-            "corpusDatasetId": payload.corpusDatasetId,
-            "modelId": selected_model["id"] if selected_model else None,
-            "modelName": selected_model["name"] if selected_model else None,
-            "providers": {
-                "base": "openrouter" if payload.runBase else None,
-                "rag": "openrouter" if payload.runRag else None,
-                "fineTuned": "modal" if payload.runFineTuned else None,
-                "fineTunedRag": "modal" if payload.runFineTunedRag else None,
-            },
-        }
+        base_metadata = {**job_metadata, "currentStep": "running", "completedModes": []}
         update_job_manifest(job_path, status="running", metadata=base_metadata)
         run_dir.mkdir(parents=True, exist_ok=True)
         run_manifest = {
@@ -2100,12 +2532,7 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
             "type": "evaluation",
             "modelId": selected_model["id"] if selected_model else None,
             "modelName": selected_model["name"] if selected_model else None,
-            "providers": {
-                "base": "openrouter" if "base" in selected_modes else None,
-                "rag": "openrouter" if "rag" in selected_modes else None,
-                "fineTuned": "modal" if "fine_tuned" in selected_modes else None,
-                "fineTunedRag": "modal" if "fine_tuned_rag" in selected_modes else None,
-            },
+            "providers": providers,
         }
         write_json(run_dir / RUN_MANIFEST_FILE, run_manifest)
         db_store.upsert_eval_run(
@@ -2119,76 +2546,80 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
             manifest=run_manifest,
         )
         benchmark_path = run_dir / "benchmark.jsonl"
-        qa_output_path = run_dir / "held_out_qa_dataset.jsonl"
         prediction_files: dict[str, Path] = {}
         base_model_name = (selected_model or {}).get("baseModel") or "meta-llama/Meta-Llama-3.1-8B-Instruct"
+        reserved_usd = 0.0
         try:
             adapter_url = None
-            if selected_model and any(mode in {"fine_tuned", "fine_tuned_rag"} for mode in selected_modes):
+            if use_modal_gpu and selected_model:
                 adapter_url = model_storage.create_model_archive_signed_url(selected_model)
 
-            benchmark_dataset = dataset_by_id(payload.benchmarkDatasetId or "", user)
             dataset_storage.copy_dataset_artifact_to_path(benchmark_dataset, benchmark_path)
-            append_job_log(job_path, f"Using existing benchmark dataset {benchmark_dataset['name']}.\n")
+            benchmark_samples = load_benchmark_samples(benchmark_path)
+            append_job_log(job_path, f"Using existing benchmark dataset {benchmark_dataset['name']} ({len(benchmark_samples)} questions).\n")
 
             for mode in selected_modes:
                 base_metadata["currentStep"] = f"running_{mode}"
                 update_job_manifest(job_path, metadata=base_metadata)
                 output_path = run_dir / f"{mode}_predictions.jsonl"
-                provider = "modal" if mode in {"fine_tuned", "fine_tuned_rag"} else "openrouter"
-                command = [
-                    sys.executable,
-                    "-m",
-                    "backend.evaluation.generate_predictions",
-                    "--benchmark",
-                    str(benchmark_path),
-                    "--output",
-                    str(output_path),
-                    "--system-name",
-                    f"{mode}_model",
-                    "--mode",
-                    mode,
-                    "--provider",
-                    provider,
-                    "--base-model",
-                    base_model_name,
-                    "--top-k",
-                    str(payload.topK),
-                    "--max-new-tokens",
-                    str(payload.maxNewTokens),
-                    "--temperature",
-                    str(payload.temperature),
-                ]
-                if provider == "openrouter":
-                    command.extend(
-                        [
-                            "--remote-model",
-                            openrouter_eval_model,
-                            "--api-base",
-                            default_evaluation_openrouter_api_base(),
-                        ]
-                    )
-                if mode in {"rag", "fine_tuned_rag"}:
-                    command.extend(["--collection", collection_name])
-                if mode in {"fine_tuned", "fine_tuned_rag"}:
-                    command.extend(
-                        [
-                            "--model-id",
-                            selected_model["id"],
-                            "--model-artifact-name",
-                            selected_model["name"],
-                            "--adapter-url",
-                            adapter_url,
-                            "--adapter-cache-key",
-                            selected_model["archivePath"],
-                            "--peft-method",
-                            selected_model.get("peftMethod") or "qlora",
-                        ]
-                    )
-                    if selected_model.get("loraRank") is not None:
-                        command.extend(["--lora-rank", str(selected_model["loraRank"])])
-                append_job_log(job_path, f"Running prediction mode {mode}...\n")
-                run_logged_command(command, cwd=ROOT_DIR, path=job_path, step_label=f"Prediction generation ({mode})")
+                if mode in uploaded_predictions:
+                    append_job_log(job_path, f"Using uploaded Colab answers for {MODE_LABELS[mode]}.\n")
+                    write_uploaded_predictions(benchmark_samples, uploaded_predictions[mode], mode, output_path)
+                else:
+                    provider = "modal" if mode in FINE_TUNED_MODES else "openrouter"
+                    command = [
+                        sys.executable,
+                        "-m",
+                        "backend.evaluation.generate_predictions",
+                        "--benchmark",
+                        str(benchmark_path),
+                        "--output",
+                        str(output_path),
+                        "--system-name",
+                        f"{mode}_model",
+                        "--mode",
+                        mode,
+                        "--provider",
+                        provider,
+                        "--base-model",
+                        base_model_name,
+                        "--top-k",
+                        str(payload.topK),
+                        "--max-new-tokens",
+                        str(payload.maxNewTokens),
+                        "--temperature",
+                        str(payload.temperature),
+                    ]
+                    if provider == "openrouter":
+                        command.extend(
+                            [
+                                "--remote-model",
+                                openrouter_eval_model,
+                                "--api-base",
+                                default_evaluation_openrouter_api_base(),
+                            ]
+                        )
+                    if mode in {"rag", "fine_tuned_rag"}:
+                        command.extend(["--collection", collection_name])
+                    if mode in FINE_TUNED_MODES:
+                        command.extend(
+                            [
+                                "--model-id",
+                                selected_model["id"],
+                                "--model-artifact-name",
+                                selected_model["name"],
+                                "--adapter-url",
+                                adapter_url,
+                                "--adapter-cache-key",
+                                selected_model["archivePath"],
+                                "--peft-method",
+                                selected_model.get("peftMethod") or "qlora",
+                            ]
+                        )
+                        if selected_model.get("loraRank") is not None:
+                            command.extend(["--lora-rank", str(selected_model["loraRank"])])
+                    append_job_log(job_path, f"Running prediction mode {mode}...\n")
+                    run_logged_command(command, cwd=ROOT_DIR, path=job_path, step_label=f"Prediction generation ({mode})")
                 prediction_files[mode] = output_path
                 base_metadata["completedModes"] = [*base_metadata["completedModes"], mode]
                 base_metadata["currentStep"] = f"completed_{mode}"
@@ -2196,6 +2627,7 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
 
             base_metadata["currentStep"] = "scoring"
             update_job_manifest(job_path, metadata=base_metadata)
+            bertscore_backend, reserved_usd = plan_bertscore(len(benchmark_samples) * len(prediction_files))
             compare_command = [
                 sys.executable,
                 "-m",
@@ -2204,6 +2636,8 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
                 str(benchmark_path),
                 "--output-dir",
                 str(run_dir / "scored"),
+                "--bertscore-backend",
+                bertscore_backend,
             ]
             mode_flag_map = {
                 "base": "--base-predictions",
@@ -2217,6 +2651,9 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
             append_job_log(job_path, "Scoring model outputs...\n")
             run_logged_command(compare_command, cwd=ROOT_DIR, path=job_path, step_label="Evaluation scoring")
             summary_payload = load_json(run_dir / "scored" / "comparison_summary.json", {})
+            if isinstance(summary_payload, dict):
+                settle_bertscore(reserved_usd, summary_payload.get("bertscore"))
+                reserved_usd = 0.0
             base_metadata["currentStep"] = "saving_report"
             update_job_manifest(job_path, metadata=base_metadata)
             append_job_log(job_path, "Saving evaluation report...\n")
@@ -2233,7 +2670,7 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
                 job_path,
                 status="completed",
                 metadata={**base_metadata, "currentStep": "completed"},
-                result={"runId": run_id, "collectionName": collection_name},
+                result={"runId": run_id},
             )
             append_job_log(job_path, f"Evaluation completed for run {run_id}.\n")
         except Exception as exc:
@@ -2252,14 +2689,66 @@ def start_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any]) ->
                 except Exception as persist_exc:
                     append_job_log(job_path, f"Failed to persist evaluation artifact: {persist_exc}\n")
             update_job_manifest(job_path, status="failed", error=summarize_evaluation_failure(exc, job_path))
+        finally:
+            remove_tree_if_exists(run_dir.parent)
 
-    start_background_job(path, runner)
+    start_background_job(path, runner, api_key)
     return job
+
+
+def build_colab_kit(payload: ColabKitPayload, user: dict[str, Any], api_key: str | None) -> tuple[str, bytes]:
+    modes = list(dict.fromkeys(payload.modes))
+    if any(mode not in FINE_TUNED_MODES for mode in modes):
+        raise HTTPException(status_code=400, detail="A Colab kit is for the Fine-tuned and Fine-tuned + RAG modes.")
+    benchmark_dataset = dataset_by_id(payload.benchmarkDatasetId, user)
+    collection_name = None
+    if "fine_tuned_rag" in modes:
+        corpus_dataset = dataset_by_id(payload.corpusDatasetId, user) if payload.corpusDatasetId else None
+        collection_name = dataset_collection_key(corpus_dataset)
+        if not collection_name:
+            raise HTTPException(
+                status_code=400,
+                detail="Fine-tuned + RAG needs a corpus dataset that has been prepared for search. Ingest the corpus dataset first.",
+            )
+        require_ai_key(api_key)
+
+    with tempfile.TemporaryDirectory(prefix="daltp_kit_") as temp_dir:
+        benchmark_path = Path(temp_dir) / "benchmark.jsonl"
+        dataset_storage.copy_dataset_artifact_to_path(benchmark_dataset, benchmark_path)
+        try:
+            samples = load_benchmark_samples(benchmark_path)
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=sanitize_user_visible_error(str(exc))) from exc
+        with credentials.use_openrouter_key(api_key):
+            try:
+                prompts = colab_kit.build_prompts(samples, modes, collection_name, payload.topK)
+            except Exception as exc:
+                message = credentials.redact(str(exc))
+                raise HTTPException(
+                    status_code=400,
+                    detail=openrouter_problem(message) or "DALTP could not look up the RAG context for this kit. Please try again.",
+                ) from exc
+
+    archive = colab_kit.build_archive(
+        prompts=prompts,
+        benchmark_name=benchmark_dataset["name"],
+        base_model=payload.baseModel,
+        max_new_tokens=payload.maxNewTokens,
+        temperature=payload.temperature,
+    )
+    file_name = f"daltp-colab-kit-{slugify(benchmark_dataset['name'])}.zip"
+    return file_name, archive
 
 
 @app.on_event("startup")
 def startup() -> None:
     db_store.initialize_metadata_store()
+    # A restart ends every background thread, so nothing is still running.
+    db_store.fail_unfinished_jobs(
+        "The server restarted while this job was running. Please start it again.",
+        now_iso(),
+    )
+    db_store.delete_expired_sessions((datetime.now(timezone.utc) - timedelta(days=SESSION_IDLE_DAYS)).isoformat())
 
 
 @app.get("/api/health")
@@ -2268,7 +2757,9 @@ def health() -> dict[str, str]:
 
 
 @app.post("/api/auth/register")
-def register(payload: RegisterPayload) -> dict[str, Any]:
+def register(payload: RegisterPayload, request: Request) -> dict[str, Any]:
+    if not REGISTER_LIMITER.allow(client_ip(request)):
+        raise HTTPException(status_code=429, detail="Too many sign-ups from this network. Try again in an hour.")
     if "@" not in payload.email:
         raise HTTPException(status_code=400, detail="Please provide a valid email address.")
     existing = db_store.get_user_by_email(payload.email.lower())
@@ -2300,7 +2791,9 @@ def register(payload: RegisterPayload) -> dict[str, Any]:
 
 
 @app.post("/api/auth/login")
-def login(payload: LoginPayload) -> dict[str, Any]:
+def login(payload: LoginPayload, request: Request) -> dict[str, Any]:
+    if not LOGIN_IP_LIMITER.allow(client_ip(request)) or not LOGIN_EMAIL_LIMITER.allow(payload.email.strip().lower()):
+        raise HTTPException(status_code=429, detail="Too many sign-in attempts. Wait 15 minutes, then try again.")
     if "@" not in payload.email:
         raise HTTPException(status_code=400, detail="Please provide a valid email address.")
     user = db_store.get_user_by_email(payload.email.lower())
@@ -2343,7 +2836,7 @@ def logout(user: dict[str, Any] = Depends(get_current_user), authorization: str 
 
 @app.get("/api/platform/options")
 def get_platform_options(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-    return options_payload()
+    return {**options_payload(), "features": features_payload()}
 
 
 @app.get("/api/dashboard")
@@ -2461,8 +2954,12 @@ def upload_dataset(payload: DatasetUploadPayload, user: dict[str, Any] = Depends
 
 
 @app.post("/api/datasets/generate")
-def generate_dataset(payload: DatasetGeneratePayload, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-    job = start_dataset_generation_job(payload, user)
+def generate_dataset(
+    payload: DatasetGeneratePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+    api_key: str | None = Depends(request_openrouter_key),
+) -> dict[str, Any]:
+    job = start_dataset_generation_job(payload, user, api_key)
     return {"job": job}
 
 
@@ -2471,8 +2968,9 @@ def ingest_dataset_collection(
     dataset_id: str,
     payload: DatasetVectorIngestPayload,
     user: dict[str, Any] = Depends(get_current_user),
+    api_key: str | None = Depends(request_openrouter_key),
 ) -> dict[str, Any]:
-    job = start_vector_ingestion_job(dataset_id, payload, user)
+    job = start_vector_ingestion_job(dataset_id, payload, user, api_key)
     return {"job": job}
 
 
@@ -2549,6 +3047,61 @@ def remove_job(job_id: str, user: dict[str, Any] = Depends(get_current_user)) ->
 
 
 @app.post("/api/evaluation/jobs")
-def create_evaluation_job(payload: EvaluationJobPayload, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
-    job = start_evaluation_job(payload, user)
+def create_evaluation_job(
+    payload: EvaluationJobPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+    api_key: str | None = Depends(request_openrouter_key),
+) -> dict[str, Any]:
+    job = start_evaluation_job(payload, user, api_key)
     return {"job": job}
+
+
+@app.post("/api/evaluation/colab-kit")
+def download_colab_kit(
+    payload: ColabKitPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+    api_key: str | None = Depends(request_openrouter_key),
+) -> Response:
+    file_name, archive = build_colab_kit(payload, user, api_key)
+    return Response(
+        content=archive,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{file_name}"'},
+    )
+
+
+@app.post("/api/openrouter/key-status")
+def openrouter_key_status(
+    user: dict[str, Any] = Depends(get_current_user),
+    api_key: str | None = Depends(request_openrouter_key),
+) -> dict[str, Any]:
+    """Check a visitor's key with OpenRouter. The key itself is never returned or stored."""
+    import requests
+
+    if not api_key:
+        raise HTTPException(status_code=400, detail="Paste an OpenRouter key first.")
+    try:
+        response = requests.get(
+            f"{credentials.OPENROUTER_API_BASE}/key",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        raise HTTPException(status_code=502, detail="DALTP couldn't reach OpenRouter to check the key. Try again in a minute.") from exc
+    if response.status_code in {401, 403}:
+        return {"valid": False, "message": "OpenRouter doesn't recognise this key."}
+    if not response.ok:
+        raise HTTPException(status_code=502, detail="OpenRouter didn't answer the key check. Try again in a minute.")
+    data = (response.json() or {}).get("data") or {}
+
+    def number(value: Any) -> float | None:
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    return {
+        "valid": True,
+        "label": str(data.get("label") or "")[:80] or None,
+        "usage": number(data.get("usage")),
+        "limit": number(data.get("limit")),
+        "limitRemaining": number(data.get("limit_remaining")),
+        "isFreeTier": bool(data.get("is_free_tier")),
+    }

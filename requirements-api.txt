@@ -1,0 +1,22 @@
+# What the DALTP API needs on a small host (no GPU, 512 MB): no torch,
+# transformers or training libraries. BERTScore runs on the Modal worker
+# (backend/evaluation/modal_bertscore.py) and fine-tuned answers in Colab.
+# requirements.txt still lists everything for local training and scoring.
+fastapi==0.136.0
+uvicorn==0.44.0
+pydantic==2.12.5
+python-multipart==0.0.29
+python-dotenv==1.2.2
+requests==2.32.5
+openai==2.29.0
+psycopg[binary]==3.3.4
+azure-storage-blob==12.29.0
+langchain-text-splitters==1.1.1
+numpy==2.4.3
+pandas==3.0.1
+openpyxl==3.1.5
+PyMuPDF==1.27.2
+python-docx==1.2.0
+rouge-score==0.1.2
+nltk==3.9.4
+absl-py==2.4.0
