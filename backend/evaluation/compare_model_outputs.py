@@ -194,9 +194,10 @@ def remote_bertscore(predictions, references):
     """
     import requests
 
-    url = os.getenv("DALTP_BERTSCORE_MODAL_URL") or ""
-    token_id = os.getenv("DALTP_MODAL_PROXY_TOKEN_ID") or ""
-    token_secret = os.getenv("DALTP_MODAL_PROXY_TOKEN_SECRET") or ""
+    # Values pasted into a host dashboard often pick up spaces or quotes.
+    url = (os.getenv("DALTP_BERTSCORE_MODAL_URL") or "").strip().strip("'\"").rstrip("/")
+    token_id = (os.getenv("DALTP_MODAL_PROXY_TOKEN_ID") or "").strip().strip("'\"")
+    token_secret = (os.getenv("DALTP_MODAL_PROXY_TOKEN_SECRET") or "").strip().strip("'\"")
     if not url or not token_id or not token_secret:
         raise RuntimeError("The BERTScore worker is not configured.")
     if len(predictions) > REMOTE_MAX_PAIRS:
@@ -219,6 +220,18 @@ def remote_bertscore(predictions, references):
     if not isinstance(values, list) or len(values) != len(predictions):
         raise RuntimeError("The BERTScore worker returned an unexpected response.")
     return [float(value) for value in values], payload.get("model"), wall_seconds
+
+
+def describe_remote_failure(exc):
+    """A short reason for the job log. Never includes headers or tokens."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status in (401, 403):
+        return f"HTTP {status}, the Modal proxy token was refused (check DALTP_MODAL_PROXY_TOKEN_ID and _SECRET)"
+    if status == 404:
+        return "HTTP 404, no worker at DALTP_BERTSCORE_MODAL_URL"
+    if status:
+        return f"HTTP {status}"
+    return type(exc).__name__
 
 
 def compute_bertscores(system_pairs, backend, primary_model):
@@ -266,7 +279,7 @@ def compute_bertscores(system_pairs, backend, primary_model):
         except Exception as exc:
             # A request was attempted, so count it even though it failed.
             usage["calls"] = 1
-            print(f"BERTScore unavailable from the remote worker: {type(exc).__name__}. Continuing with ROUGE-L and Fact Coverage.", flush=True)
+            print(f"BERTScore unavailable from the remote worker: {describe_remote_failure(exc)}. Continuing with ROUGE-L and Fact Coverage.", flush=True)
             for system_name in system_pairs:
                 results[system_name] = {"values": None, "status": "unavailable", "model": None}
         return results, usage

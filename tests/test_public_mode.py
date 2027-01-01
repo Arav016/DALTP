@@ -425,3 +425,18 @@ class ApiEndpointTests(unittest.TestCase):
         self.assertTrue(limiter.allow("1.2.3.4"))
         self.assertFalse(limiter.allow("1.2.3.4"))
         self.assertTrue(limiter.allow("5.6.7.8"))
+
+
+class RemoteFailureMessageTests(unittest.TestCase):
+    def test_status_codes_are_named_without_secrets(self) -> None:
+        import requests
+        from backend.evaluation import compare_model_outputs as cmo
+
+        response = requests.Response()
+        response.status_code = 401
+        message = cmo.describe_remote_failure(requests.HTTPError(response=response))
+        self.assertIn("401", message)
+        self.assertIn("proxy token", message)
+        response.status_code = 404
+        self.assertIn("404", cmo.describe_remote_failure(requests.HTTPError(response=response)))
+        self.assertEqual(cmo.describe_remote_failure(TimeoutError()), "TimeoutError")
